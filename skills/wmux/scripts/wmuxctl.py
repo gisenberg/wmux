@@ -55,6 +55,7 @@ def runtime_label(runtime: str) -> str:
         "codex": "Codex",
         "claude": "Claude",
         "prime-agent": "Prime Agent",
+        "agy": "Antigravity",
     }.get(runtime, runtime)
 
 
@@ -2716,8 +2717,8 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--rows", type=int, default=36)
     run.set_defaults(func=cmd_run, enter=True)
 
-    delegate = subparsers.add_parser("delegate", help="run a visible OpenCode, Codex, Claude, or Prime Agent task")
-    delegate.add_argument("runtime", choices=("opencode", "codex", "claude", "prime-agent"), help="agent CLI to run in the target pane")
+    delegate = subparsers.add_parser("delegate", help="run a visible OpenCode, Codex, Claude, Prime Agent, or Antigravity task")
+    delegate.add_argument("runtime", choices=("opencode", "codex", "claude", "prime-agent", "agy"), help="agent CLI to run in the target pane")
     delegate.add_argument("machine", help="reachable POSIX or Windows machine id")
     delegate.add_argument("--directory", required=True, help="absolute target working directory")
     delegate.add_argument("--prompt-file", default="", help="UTF-8 prompt file; use - or omit with piped stdin")
@@ -2765,8 +2766,8 @@ def build_parser() -> argparse.ArgumentParser:
     delegate.add_argument("--rows", type=int, default=36)
     delegate.set_defaults(func=cmd_delegate)
 
-    tui = subparsers.add_parser("tui", help="start a visible interactive OpenCode, Codex, Claude, or Prime Agent TUI on a POSIX target")
-    tui.add_argument("runtime", choices=("opencode", "codex", "claude", "prime-agent"), help="agent CLI to start")
+    tui = subparsers.add_parser("tui", help="start a visible interactive OpenCode, Codex, Claude, Prime Agent, or Antigravity TUI on a POSIX target")
+    tui.add_argument("runtime", choices=("opencode", "codex", "claude", "prime-agent", "agy"), help="agent CLI to start")
     tui.add_argument("machine", help="reachable POSIX machine id")
     tui.add_argument("--directory", required=True, help="absolute target working directory")
     tui.add_argument("--prompt-file", default="", help="UTF-8 prompt file; use - or pipe stdin")

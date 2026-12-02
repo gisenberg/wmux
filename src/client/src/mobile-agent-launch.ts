@@ -1,11 +1,12 @@
 import type { MachineKind } from "./types";
 
-export type MobileAgentLauncher = "codex" | "claude" | "prime-agent";
+export type MobileAgentLauncher = "codex" | "claude" | "prime-agent" | "agy";
 
 const agentArguments: Record<MobileAgentLauncher, string> = {
   codex: "--dangerously-bypass-approvals-and-sandbox",
   claude: "--dangerously-skip-permissions",
   "prime-agent": "",
+  agy: "--dangerously-skip-permissions",
 };
 
 export const mobileAgentLaunchCommand = (agent: MobileAgentLauncher, machineKind?: MachineKind): string => {

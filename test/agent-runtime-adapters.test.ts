@@ -8,6 +8,10 @@ import {
   agentRuntimeAdapter,
 } from "../src/server/agent-runtimes/index.js";
 import {
+  agyHeadlessAdapter,
+  agyTuiAdapter,
+} from "../src/server/agent-runtimes/agy.js";
+import {
   claudeHeadlessAdapter,
 } from "../src/server/agent-runtimes/claude.js";
 import {
@@ -48,6 +52,7 @@ test("TUI marker parsing survives chunks and terminal styling", () => {
 
 test("runtime adapters keep prompts out of process arguments", () => {
   for (const adapter of [
+    agyHeadlessAdapter,
     claudeHeadlessAdapter,
     codexHeadlessAdapter,
     opencodeHeadlessAdapter,
@@ -124,6 +129,18 @@ test("headless adapters parse recorded structured output", () => {
     createAdapterScanState(),
   );
   assert.deepEqual(primeAgentAborted, [{ type: "error", message: "Prime Agent failed" }]);
+
+  const agy = agyHeadlessAdapter.classifyOutput(
+    '{"event":"result","result":{"conversation_id":"conv-1","status":"SUCCESS","response":"Agy done\\n"}}\n',
+    createAdapterScanState(),
+  );
+  assert.deepEqual(agy, [{ type: "text", text: "Agy done\n" }]);
+
+  const agyError = agyHeadlessAdapter.classifyOutput(
+    '{"event":"result","result":{"conversation_id":"conv-1","status":"ERROR","response":"","error":"model unavailable"}}\n',
+    createAdapterScanState(),
+  );
+  assert.deepEqual(agyError, [{ type: "error", message: "model unavailable" }]);
 });
 
 test("Codex and OpenCode TUI quirks are adapter-owned", () => {
@@ -191,6 +208,52 @@ test("Prime Agent headless delegation requires explicit full-access acknowledgem
       ],
       stdin: "prompt",
     },
+  );
+});
+
+test("Antigravity (agy) adapter enforces plan mode without writeAccess and builds TUI launch", () => {
+  const readOnly = agyHeadlessAdapter.buildLaunch({
+    ...request,
+    runtime: "agy",
+    writeAccess: false,
+    unattended: true,
+  });
+  assert.deepEqual(readOnly, {
+    file: "agy",
+    args: ["--input-format", "text", "--output-format", "stream-json", "--mode", "plan"],
+    cwd: "/work/repository",
+    stdin: "prompt",
+  });
+
+  const interactiveWrite = agyHeadlessAdapter.buildLaunch({
+    ...request,
+    runtime: "agy",
+    writeAccess: true,
+    unattended: false,
+  });
+  assert.deepEqual(interactiveWrite.args, [
+    "--input-format", "text", "--output-format", "stream-json", "--mode", "accept-edits",
+  ]);
+
+  const unattendedWrite = agyHeadlessAdapter.buildLaunch({
+    ...request,
+    runtime: "agy",
+    writeAccess: true,
+    unattended: true,
+    model: "Gemini 4 Neon (High)",
+  });
+  assert.deepEqual(unattendedWrite.args, [
+    "--input-format", "text", "--output-format", "stream-json", "--mode", "auto",
+    "--dangerously-skip-permissions", "--model", "Gemini 4 Neon (High)",
+  ]);
+
+  assert.deepEqual(
+    agyTuiAdapter.buildLaunch({
+      ...request,
+      runtime: "agy",
+      model: "Gemini 4 Carbon (Low)",
+    }).args,
+    ["--model", "Gemini 4 Carbon (Low)"],
   );
 });
 

@@ -11,6 +11,7 @@ import {
 import { ensureWmuxFonts, terminalFontFamilyStack } from "./fonts";
 import { ensureGhostty } from "./terminal-loader";
 import { configureTerminalInput } from "./terminal-input";
+import { installWrappedUrlLinkProvider } from "./terminal-links";
 import {
   canApplyMobileClipboardRead,
   mobileTerminalArrowSequence,
@@ -1218,6 +1219,7 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
         touchHostShell.addEventListener("pointercancel", touchPointerCancelListener);
       }
       term.open(containerRef.current);
+      installWrappedUrlLinkProvider(term);
       rendererDevicePixelRatio = terminalRendererDevicePixelRatio(window.devicePixelRatio);
       term.setDevicePixelRatio(rendererDevicePixelRatio);
       if (predictionCanvasRef.current) {

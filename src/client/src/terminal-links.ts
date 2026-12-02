@@ -1,0 +1,479 @@
+import type { ILink, ILinkProvider, Terminal } from "ghostty-web";
+
+export interface TerminalLinkCell {
+  getCodepoint(): number;
+  isUnderline?: () => number;
+  getFgColor?: () => number;
+}
+
+export interface TerminalLinkLine {
+  length: number;
+  isWrapped?: boolean;
+  getCell(x: number): TerminalLinkCell | undefined;
+}
+
+export interface TerminalLinkBuffer {
+  length: number;
+  getLine(y: number): TerminalLinkLine | undefined;
+}
+
+export interface TerminalUrlLinkMatch {
+  text: string;
+  range: {
+    start: { x: number; y: number };
+    end: { x: number; y: number };
+  };
+}
+
+interface RowGeometry {
+  row: number;
+  line: TerminalLinkLine;
+  text: string;
+  isWrapped: boolean;
+  empty: boolean;
+  leftBorderChar: string;
+  leftBorderCol: number;
+  rightBorderChar: string;
+  rightBorderCol: number;
+  contentStart: number;
+  contentEnd: number;
+  rightBoundary: number;
+}
+
+interface LinkSegment {
+  row: number;
+  startCol: number;
+  endCol: number;
+  text: string;
+}
+
+interface LinkDetectorInternals {
+  providers?: ILinkProvider[];
+  invalidateCache?: () => void;
+}
+
+interface TerminalWithLinkDetector {
+  buffer?: { active?: TerminalLinkBuffer };
+  linkDetector?: LinkDetectorInternals;
+  registerLinkProvider?: (provider: ILinkProvider) => void;
+}
+
+const URL_SCHEME_PREFIX =
+  /^(?:https?:\/\/|mailto:|ftp:\/\/|ssh:\/\/|git:\/\/|tel:|magnet:|gemini:\/\/|gopher:\/\/|news:)/i;
+const URL_REGEX =
+  /(?:https?:\/\/|mailto:|ftp:\/\/|ssh:\/\/|git:\/\/|tel:|magnet:|gemini:\/\/|gopher:\/\/|news:)[\w\-.~:\/?#@!$&*+,;=%()]+/gi;
+const URL_CONT_REGEX = /^[\w\-.~:\/?#@!$&*+,;=%()]+/;
+const TRAILING_PUNCTUATION = /[.,;!?\]]+$/;
+const URL_SYNTAX_CHAR = /[/?&=+%_~#@:0-9-]/;
+const DANGLING_URL_END = /(?:[/?&=+%:_-]|%[0-9a-fA-F]?)$/;
+const MIN_URL_LENGTH = 9;
+const MAX_WRAP_ROWS = 24;
+const MIN_FIXED_WRAP_WIDTH = 50;
+
+const LEFT_BORDER_CHARS = new Set([
+  "│",
+  "┃",
+  "║",
+  "▏",
+  "▎",
+  "▍",
+  "▌",
+  "┆",
+  "┇",
+  "┊",
+  "┋",
+  "|",
+  ">",
+]);
+
+const RIGHT_BORDER_CHARS = new Set([
+  "│",
+  "┃",
+  "║",
+  "▕",
+  "┆",
+  "┇",
+  "┊",
+  "┋",
+  "|",
+]);
+
+const lineToText = (line: TerminalLinkLine): string => {
+  const chars: string[] = [];
+  for (let col = 0; col < line.length; col += 1) {
+    const cell = line.getCell(col);
+    if (!cell) {
+      chars.push(" ");
+      continue;
+    }
+    const codepoint = cell.getCodepoint();
+    chars.push(codepoint === 0 || codepoint < 32 ? " " : String.fromCodePoint(codepoint));
+  }
+  return chars.join("");
+};
+
+const inspectRow = (buffer: TerminalLinkBuffer, row: number): RowGeometry | null => {
+  if (row < 0 || row >= buffer.length) return null;
+  const line = buffer.getLine(row);
+  if (!line) return null;
+
+  const text = lineToText(line);
+  const cols = line.length;
+  const isWrapped = Boolean(line.isWrapped);
+
+  let left = 0;
+  while (left < cols && text[left] === " ") left += 1;
+  if (left >= cols) {
+    return {
+      row,
+      line,
+      text,
+      isWrapped,
+      empty: true,
+      leftBorderChar: "",
+      leftBorderCol: -1,
+      rightBorderChar: "",
+      rightBorderCol: -1,
+      contentStart: -1,
+      contentEnd: -1,
+      rightBoundary: cols,
+    };
+  }
+
+  let leftBorderChar = "";
+  let leftBorderCol = -1;
+  let contentStart = left;
+  if (
+    LEFT_BORDER_CHARS.has(text[left]!) &&
+    (left + 1 >= cols || text[left + 1] === " ")
+  ) {
+    leftBorderChar = text[left]!;
+    leftBorderCol = left;
+    contentStart = left + 1;
+    while (contentStart < cols && text[contentStart] === " ") contentStart += 1;
+  }
+
+  let right = cols - 1;
+  while (right >= contentStart && text[right] === " ") right -= 1;
+
+  let rightBorderChar = "";
+  let rightBorderCol = -1;
+  let contentEnd = right;
+  let rightBoundary = cols;
+  if (
+    right > contentStart &&
+    RIGHT_BORDER_CHARS.has(text[right]!) &&
+    text[right - 1] === " "
+  ) {
+    rightBorderChar = text[right]!;
+    rightBorderCol = right;
+    rightBoundary = right;
+    contentEnd = right - 1;
+    while (contentEnd >= contentStart && text[contentEnd] === " ") contentEnd -= 1;
+  }
+
+  const empty = contentStart >= cols || contentEnd < contentStart;
+  return {
+    row,
+    line,
+    text,
+    isWrapped,
+    empty,
+    leftBorderChar,
+    leftBorderCol,
+    rightBorderChar,
+    rightBorderCol,
+    contentStart: empty ? -1 : contentStart,
+    contentEnd: empty ? -1 : contentEnd,
+    rightBoundary,
+  };
+};
+
+const isCellUnderlined = (line: TerminalLinkLine, col: number): boolean =>
+  Boolean(line.getCell(col)?.isUnderline?.());
+
+const cellFgColor = (line: TerminalLinkLine, col: number): number | undefined =>
+  line.getCell(col)?.getFgColor?.();
+
+const sameContainerGeometry = (prev: RowGeometry, next: RowGeometry): boolean =>
+  prev.leftBorderChar === next.leftBorderChar &&
+  prev.leftBorderCol === next.leftBorderCol &&
+  prev.rightBorderChar === next.rightBorderChar &&
+  prev.rightBorderCol === next.rightBorderCol;
+
+const couldRowBeContinuation = (prev: RowGeometry, next: RowGeometry): boolean => {
+  if (prev.empty || next.empty) return false;
+  if (next.isWrapped) return true;
+  if (!sameContainerGeometry(prev, next)) return false;
+  const nextSlice = next.text.slice(next.contentStart, next.contentEnd + 1);
+  if (URL_SCHEME_PREFIX.test(nextSlice)) return false;
+  return true;
+};
+
+const trimAssembledUrl = (
+  segments: LinkSegment[],
+): { text: string; end: { x: number; y: number } } | null => {
+  let raw = segments.map((segment) => segment.text).join("");
+  let trimmed = raw.replace(TRAILING_PUNCTUATION, "");
+  while (trimmed.endsWith(")")) {
+    const openCount = trimmed.split("(").length - 1;
+    const closeCount = trimmed.split(")").length - 1;
+    if (closeCount > openCount) {
+      trimmed = trimmed.slice(0, -1);
+    } else {
+      break;
+    }
+  }
+  if (trimmed.length < MIN_URL_LENGTH) return null;
+
+  let charsToDrop = raw.length - trimmed.length;
+  for (let i = segments.length - 1; i >= 0; i -= 1) {
+    const seg = segments[i]!;
+    if (charsToDrop < seg.text.length) {
+      return {
+        text: trimmed,
+        end: { x: seg.endCol - charsToDrop, y: seg.row },
+      };
+    }
+    charsToDrop -= seg.text.length;
+  }
+  return null;
+};
+
+const isPositionInsideRange = (
+  col: number,
+  row: number,
+  range: TerminalUrlLinkMatch["range"],
+): boolean => {
+  if (row < range.start.y || row > range.end.y) return false;
+  if (range.start.y === range.end.y) return col >= range.start.x && col <= range.end.x;
+  if (row === range.start.y) return col >= range.start.x;
+  if (row === range.end.y) return col <= range.end.x;
+  return true;
+};
+
+export const findTerminalUrlLinks = (
+  buffer: TerminalLinkBuffer,
+  targetRow: number,
+): TerminalUrlLinkMatch[] => {
+  const rowCache = new Map<number, RowGeometry | null>();
+  const getRow = (row: number): RowGeometry | null => {
+    if (!rowCache.has(row)) rowCache.set(row, inspectRow(buffer, row));
+    return rowCache.get(row) ?? null;
+  };
+
+  const target = getRow(targetRow);
+  if (!target || target.empty) return [];
+
+  // Walk backward to locate the top of any soft- or hard-wrapped block
+  // that might contain a URL continuing onto targetRow.
+  let blockStartRow = targetRow;
+  let stepsBack = 0;
+  while (blockStartRow > 0 && stepsBack < MAX_WRAP_ROWS) {
+    const cur = getRow(blockStartRow);
+    const prev = getRow(blockStartRow - 1);
+    if (!cur || !prev || !couldRowBeContinuation(prev, cur)) break;
+    blockStartRow -= 1;
+    stepsBack += 1;
+  }
+
+  const found: TerminalUrlLinkMatch[] = [];
+
+  for (let row = blockStartRow; row <= targetRow; row += 1) {
+    const startGeom = getRow(row);
+    if (!startGeom || startGeom.empty) continue;
+
+    const scanStart = startGeom.contentStart;
+    const scanSlice = startGeom.text.slice(scanStart, startGeom.contentEnd + 1);
+    URL_REGEX.lastIndex = 0;
+
+    let match = URL_REGEX.exec(scanSlice);
+    while (match !== null) {
+      const matchStartCol = scanStart + match.index;
+      const matchEndCol = matchStartCol + match[0].length - 1;
+
+      if (found.some((existing) => isPositionInsideRange(matchStartCol, row, existing.range))) {
+        match = URL_REGEX.exec(scanSlice);
+        continue;
+      }
+
+      const segments: LinkSegment[] = [
+        {
+          row,
+          startCol: matchStartCol,
+          endCol: matchEndCol,
+          text: match[0],
+        },
+      ];
+
+      let curGeom = startGeom;
+      let curSegEndCol = matchEndCol;
+      let wrapCount = 0;
+
+      while (curSegEndCol === curGeom.contentEnd && wrapCount < MAX_WRAP_ROWS) {
+        const nextGeom = getRow(curGeom.row + 1);
+        if (!nextGeom || nextGeom.empty) break;
+
+        if (nextGeom.isWrapped) {
+          const contMatch = URL_CONT_REGEX.exec(nextGeom.text);
+          if (!contMatch) break;
+          const contText = contMatch[0];
+          const contEndCol = contText.length - 1;
+          segments.push({
+            row: nextGeom.row,
+            startCol: 0,
+            endCol: contEndCol,
+            text: contText,
+          });
+          curGeom = nextGeom;
+          curSegEndCol = contEndCol;
+          wrapCount += 1;
+          continue;
+        }
+
+        if (!sameContainerGeometry(curGeom, nextGeom)) break;
+
+        const indentMatches =
+          nextGeom.contentStart === curGeom.contentStart ||
+          (curGeom.row === row && nextGeom.contentStart === matchStartCol);
+        if (!indentMatches) break;
+
+        const nextSlice = nextGeom.text.slice(nextGeom.contentStart, nextGeom.contentEnd + 1);
+        const contMatch = URL_CONT_REGEX.exec(nextSlice);
+        if (!contMatch) break;
+        if (URL_SCHEME_PREFIX.test(contMatch[0])) break;
+
+        const curUnderlined = isCellUnderlined(curGeom.line, curSegEndCol);
+        const nextUnderlined = isCellUnderlined(nextGeom.line, nextGeom.contentStart);
+        if (curUnderlined !== nextUnderlined) break;
+
+        const curFg = cellFgColor(curGeom.line, curSegEndCol);
+        const nextFg = cellFgColor(nextGeom.line, nextGeom.contentStart);
+        const sameStyledUnderline =
+          curUnderlined &&
+          nextUnderlined &&
+          (curFg === undefined || nextFg === undefined || curFg === nextFg);
+
+        let contText = contMatch[0];
+        if (sameStyledUnderline) {
+          let styledLen = 0;
+          while (styledLen < contText.length) {
+            const col = nextGeom.contentStart + styledLen;
+            const fg = cellFgColor(nextGeom.line, col);
+            if (!isCellUnderlined(nextGeom.line, col)) break;
+            if (curFg !== undefined && fg !== undefined && fg !== curFg) break;
+            styledLen += 1;
+          }
+          contText = contText.slice(0, styledLen);
+          if (!contText) break;
+        }
+
+        const rightMargin = curGeom.rightBoundary - 1 - curGeom.contentEnd;
+        const maxRightMargin = Math.max(8, curGeom.contentStart + 4);
+        const curContentWidth = curGeom.contentEnd - curGeom.contentStart + 1;
+        const nearRightEdge = rightMargin <= maxRightMargin;
+        const nextHasSpaces = contText.length < nextSlice.length;
+        const fixedWidthWrap =
+          curContentWidth >= MIN_FIXED_WRAP_WIDTH &&
+          (sameStyledUnderline ||
+            (!nextHasSpaces &&
+              (nextGeom.contentEnd === curGeom.contentEnd ||
+                URL_SYNTAX_CHAR.test(contText) ||
+                DANGLING_URL_END.test(segments[segments.length - 1]!.text))));
+
+        if (!nearRightEdge && !fixedWidthWrap) break;
+
+        if (!sameStyledUnderline) {
+          const startedInline = matchStartCol > startGeom.contentStart;
+          if (nextHasSpaces) {
+            const prevText = segments[segments.length - 1]!.text;
+            const looksLikeUrlPart =
+              URL_SYNTAX_CHAR.test(contText) || DANGLING_URL_END.test(prevText);
+            if (!looksLikeUrlPart) break;
+          } else if (startedInline && !nearRightEdge) {
+            const prevText = segments[segments.length - 1]!.text;
+            if (!URL_SYNTAX_CHAR.test(contText) && !DANGLING_URL_END.test(prevText)) break;
+          }
+        }
+
+        const contEndCol = nextGeom.contentStart + contText.length - 1;
+        segments.push({
+          row: nextGeom.row,
+          startCol: nextGeom.contentStart,
+          endCol: contEndCol,
+          text: contText,
+        });
+        curGeom = nextGeom;
+        curSegEndCol = contEndCol;
+        wrapCount += 1;
+      }
+
+      const assembled = trimAssembledUrl(segments);
+      if (assembled) {
+        found.push({
+          text: assembled.text,
+          range: {
+            start: { x: matchStartCol, y: row },
+            end: assembled.end,
+          },
+        });
+      }
+
+      match = URL_REGEX.exec(scanSlice);
+    }
+  }
+
+  return found.filter(
+    (link) => link.range.start.y <= targetRow && link.range.end.y >= targetRow,
+  );
+};
+
+export const createWrappedUrlLinkProvider = (
+  term: TerminalWithLinkDetector,
+  openUrl: (url: string) => void = (url) => {
+    window.open(url, "_blank", "noopener,noreferrer");
+  },
+): ILinkProvider => ({
+  provideLinks(y: number, callback: (links: ILink[] | undefined) => void) {
+    const buffer = term.buffer?.active;
+    if (!buffer) {
+      callback(undefined);
+      return;
+    }
+    const matches = findTerminalUrlLinks(buffer, y);
+    if (matches.length === 0) {
+      callback(undefined);
+      return;
+    }
+    callback(
+      matches.map((match) => ({
+        text: match.text,
+        range: match.range,
+        activate: (event: MouseEvent) => {
+          if (event.ctrlKey || event.metaKey) openUrl(match.text);
+        },
+      })),
+    );
+  },
+  dispose() {},
+});
+
+const isBuiltInUrlRegexProvider = (provider: ILinkProvider): boolean =>
+  typeof (provider as { lineToText?: unknown }).lineToText === "function";
+
+export const installWrappedUrlLinkProvider = (term: Terminal): void => {
+  const internalTerm = term as unknown as TerminalWithLinkDetector;
+  const provider = createWrappedUrlLinkProvider(internalTerm);
+  const detector = internalTerm.linkDetector;
+  if (detector && Array.isArray(detector.providers)) {
+    const builtInIndex = detector.providers.findIndex(isBuiltInUrlRegexProvider);
+    if (builtInIndex >= 0) {
+      detector.providers[builtInIndex] = provider;
+    } else {
+      detector.providers.push(provider);
+    }
+    detector.invalidateCache?.();
+    return;
+  }
+  internalTerm.registerLinkProvider?.(provider);
+};

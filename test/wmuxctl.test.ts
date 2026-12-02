@@ -1983,7 +1983,7 @@ test("generic scripts/wmuxctl wrapper routes tui help to the canonical CLI", asy
     ? await execFileAsync("bash", [wrapper.replaceAll("\\", "/"), "tui", "--help"], { cwd: repoRoot })
     : await execFileAsync(wrapper, ["tui", "--help"], { cwd: repoRoot });
   assert.match(result.stdout, /--accept-trust/);
-  assert.match(result.stdout, /\{opencode,codex,claude,prime-agent\}/);
+  assert.match(result.stdout, /\{opencode,codex,claude,prime-agent,agy\}/);
 });
 
 const fastTuiGate = ["--gate-timeout", "0.05"];

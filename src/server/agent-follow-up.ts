@@ -32,6 +32,7 @@ const MAX_CONTEXT_BYTES = 48 * 1024;
 const MAX_SNAPSHOT_PROMPT_BYTES = 64 * 1024;
 const DEFAULT_TURN_TIMEOUT_MS = 30 * 60 * 1_000;
 const SAFE_HEADLESS_FOLLOW_UP_RUNTIMES = new Set<AgentRuntime>([
+  "agy",
   "claude",
   "codex",
 ]);
