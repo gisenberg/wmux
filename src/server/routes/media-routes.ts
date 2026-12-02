@@ -8,6 +8,7 @@ import {
 } from "./route.js";
 
 const MAX_UPLOAD_BODY = 12 * 1024 * 1024;
+const MAX_CLIPBOARD_BODY = 2 * 1024 * 1024 + 64 * 1024;
 const MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024;
 const MAX_KITTY_SOURCE_REQUEST_BODY = 16 * 1024;
 
@@ -184,7 +185,7 @@ export const mediaRoutes: readonly ApiRoute[] = [
       ["helper"],
     ),
     handler: async ({ deps, readJsonBody, sendJson }) => {
-      const body = (await readJsonBody()) as {
+      const body = (await readJsonBody(MAX_CLIPBOARD_BODY)) as {
         workspaceId?: string;
         tabId?: string;
         paneId?: string;
@@ -200,7 +201,11 @@ export const mediaRoutes: readonly ApiRoute[] = [
         paneId: body.paneId,
         text: body.text,
       });
-      sendJson(201, { clipboard });
+      const deliveredClients = deps.connectedEventClients?.();
+      sendJson(201, {
+        clipboard,
+        ...(deliveredClients === undefined ? {} : { deliveredClients }),
+      });
     },
   },
   {

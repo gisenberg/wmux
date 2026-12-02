@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 
 import { api, UnauthorizedError } from "../api";
 import { BootstrapRecovery } from "../bootstrap-recovery";
 import { useEventStream } from "../useEventStream";
-import type { BootstrapPayload, EventServerMessage } from "../types";
+import type { BootstrapPayload, EventServerMessage, TerminalClipboard } from "../types";
 import type { AppStore } from "./core";
 import {
   applyEventDelta,
@@ -20,6 +20,7 @@ interface StoreLifecycleOptions {
   rebaseIncomingState: (payload: BootstrapPayload) => BootstrapPayload;
   activateRouteTarget: (payload: BootstrapPayload) => BootstrapPayload;
   describeError: (error: unknown) => string;
+  onClipboard?: (clipboard: TerminalClipboard) => void;
 }
 
 export const useStoreLifecycle = ({
@@ -27,6 +28,7 @@ export const useStoreLifecycle = ({
   rebaseIncomingState,
   activateRouteTarget,
   describeError,
+  onClipboard,
 }: StoreLifecycleOptions) => {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [authRequired, setAuthRequired] = useState(false);
@@ -92,6 +94,7 @@ export const useStoreLifecycle = ({
 
   const eventStream = useEventStream({
     enabled: !authRequired,
+    onClipboard,
     onRecoveryRequested: () => { void loadRef.current(); },
     onResync: (payload) => {
       if (!bootstrapSatisfiesEventDelta(pendingEventResync.current, payload)) return;

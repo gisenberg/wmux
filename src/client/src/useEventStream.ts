@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { writeBrowserClipboard } from "./clipboard";
 import { notificationTargetHref } from "./route-state";
 import { withTokenParam } from "./token";
 import type {
   BootstrapPayload,
   EventClientMessage,
   EventServerMessage,
+  TerminalClipboard,
   TerminalMedia,
   TerminalNotification,
 } from "./types";
@@ -18,6 +18,7 @@ interface UseEventStreamCallbacks {
   onRecoveryRequested: () => void;
   onHealth: (delta: Extract<EventServerMessage, { type: "health" }>) => void;
   onDelta: (delta: Extract<EventServerMessage, { type: "delta" }>) => void;
+  onClipboard?: (clipboard: TerminalClipboard) => void;
   enabled?: boolean;
 }
 
@@ -70,7 +71,7 @@ export function useEventStream(callbacks: UseEventStreamCallbacks) {
           setMediaItems((items) => [media, ...items.filter((item) => item.id !== media.id)].slice(0, 20));
         }
         if (message.type === "clipboard") {
-          void writeBrowserClipboard(message.clipboard.text).catch(() => undefined);
+          callbacksRef.current.onClipboard?.(message.clipboard);
         }
         if (message.type === "snapshot" && message.state) {
           callbacksRef.current.onResync(message.state);

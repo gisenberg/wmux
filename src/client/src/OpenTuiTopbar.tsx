@@ -30,6 +30,9 @@ interface OpenTuiTopbarProps {
   targetLabel: string;
   canCreate: boolean;
   canCopyLink: boolean;
+  canCopyClipboard?: boolean;
+  clipboardAttention?: boolean;
+  clipboardTitle?: string;
   canOpenStream: boolean;
   streamLive: boolean;
   streamViewerCount: number;
@@ -44,6 +47,7 @@ interface OpenTuiTopbarProps {
   onToggleActivity: () => void;
   onOpenStream: () => void;
   onCopyLink: () => void;
+  onCopyClipboard?: () => void;
   onEnableNotifications: () => void;
   onMarkRead: () => void;
 }
@@ -56,6 +60,7 @@ type HitAction =
   | { type: "activity" }
   | { type: "stream" }
   | { type: "copy-link" }
+  | { type: "copy-clipboard" }
   | { type: "notifications" }
   | { type: "mark-read" };
 
@@ -111,6 +116,7 @@ export function OpenTuiTopbar(props: OpenTuiTopbarProps) {
     if (action.type === "activity") props.onToggleActivity();
     if (action.type === "stream") props.onOpenStream();
     if (action.type === "copy-link") props.onCopyLink();
+    if (action.type === "copy-clipboard") props.onCopyClipboard?.();
     if (action.type === "notifications") props.onEnableNotifications();
     if (action.type === "mark-read") props.onMarkRead();
   };
@@ -206,6 +212,15 @@ const drawTopbar = (
       { type: "stream" },
       false,
       props.streamLive,
+    ]);
+  }
+  if (props.canCopyClipboard) {
+    buttons.push([
+      "clip",
+      props.clipboardTitle ?? "Copy wmux clipboard buffer",
+      { type: "copy-clipboard" },
+      false,
+      Boolean(props.clipboardAttention),
     ]);
   }
   if (props.canCopyLink) buttons.push(["link", "Copy active session link", { type: "copy-link" }, false, false]);

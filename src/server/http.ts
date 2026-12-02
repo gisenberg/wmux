@@ -319,6 +319,7 @@ export const createHttpServer = (
     refreshStreamStatuses: events.refreshStreamStatuses,
     getMachineStatuses: events.getMachineStatuses,
     getStreamStatuses: events.getStreamStatuses,
+    connectedEventClients: events.connectedEventClientCount,
     markStreamMutation: events.markStreamMutation,
     resolveMachineId,
     cwdForSourcePane: (machines, sourcePane, targetMachineId) =>

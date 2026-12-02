@@ -345,6 +345,14 @@ export class EventBroadcastRuntime {
     this.sendEventMessage(ws, { type: "ready" });
   }
 
+  readonly connectedEventClientCount = (): number => {
+    let count = 0;
+    for (const ws of this.eventSockets) {
+      if (ws.readyState === ws.OPEN) count += 1;
+    }
+    return count;
+  };
+
   dispose(): void {
     this.disposed = true;
     clearInterval(this.machineHealthTimer);

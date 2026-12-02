@@ -65,7 +65,11 @@ import { isApplePlatform } from "./keybinding-platform";
 import { defaultKeybindings, displayBindingForAction, type KeybindingAction } from "../../shared/keybindings";
 import { usePaneActions } from "./usePaneActions";
 import { maxSidebarWidth, useSidebar } from "./useSidebar";
-import { writeBrowserClipboard } from "./clipboard";
+import {
+  ClipboardHandoffController,
+  writeBrowserClipboard,
+  type ClipboardHandoffState,
+} from "./clipboard";
 import { summarizeWorkspaceVersion } from "./workspace-version";
 import { useMobileViewportState } from "./mobile-viewport";
 import { loadMachineTargetId, persistMachineTargetId, resolveMachineTargetId } from "./machine-target";
@@ -116,6 +120,7 @@ import type {
   MachineStatus,
   SplitDirection,
   SurfaceTab,
+  TerminalClipboard,
   TerminalMedia,
   TerminalNotification,
   TerminalRun,
@@ -185,6 +190,69 @@ export function AppShell() {
   const [newMachineId, setNewMachineId] = useState(() => loadMachineTargetId(window.localStorage));
   const [bootComplete, setBootComplete] = useState(false);
   const { toasts, pushToast, dismissToast } = useToasts();
+  const [clipboardState, setClipboardState] = useState<ClipboardHandoffState>({ item: null, status: "idle" });
+  const clipboardControllerRef = useRef<ClipboardHandoffController | null>(null);
+  const clipboardToastIdRef = useRef<number | null>(null);
+  const dismissClipboardToast = useCallback(() => {
+    if (clipboardToastIdRef.current !== null) {
+      dismissToast(clipboardToastIdRef.current);
+      clipboardToastIdRef.current = null;
+    }
+  }, [dismissToast]);
+  const copyWmuxClipboard = useCallback(() => {
+    void clipboardControllerRef.current?.copyCurrent();
+  }, []);
+  useEffect(() => {
+    const controller = new ClipboardHandoffController({
+      onChange: setClipboardState,
+      onCopied: (item) => {
+        dismissClipboardToast();
+        clipboardToastIdRef.current = pushToast(
+          `Copied to clipboard (${formatBytes(utf8ByteLength(item.text))})`,
+          "info",
+          { status: "CLIPBOARD", durationMs: 3500 },
+        );
+      },
+      onBlocked: (item) => {
+        dismissClipboardToast();
+        clipboardToastIdRef.current = pushToast(
+          `Clipboard blocked by browser (${formatBytes(utf8ByteLength(item.text))})`,
+          "info",
+          {
+            status: "CLIPBOARD",
+            durationMs: 0,
+            dismissible: true,
+            action: {
+              label: "Copy",
+              accessibleLabel: "Copy wmux clipboard buffer",
+              run: () => {
+                void controller.copyCurrent();
+              },
+            },
+          },
+        );
+      },
+      onCopyError: (_item, error) => {
+        dismissClipboardToast();
+        clipboardToastIdRef.current = pushToast(
+          `Clipboard copy failed: ${describeActionError(error)}`,
+          "error",
+          { status: "CLIPBOARD" },
+        );
+      },
+      onExpired: () => {
+        dismissClipboardToast();
+      },
+    });
+    clipboardControllerRef.current = controller;
+    return () => {
+      controller.dispose();
+      if (clipboardControllerRef.current === controller) clipboardControllerRef.current = null;
+    };
+  }, [dismissClipboardToast, pushToast]);
+  const handleIncomingClipboard = useCallback((clipboard: TerminalClipboard) => {
+    clipboardControllerRef.current?.receive(clipboard);
+  }, []);
   useEffect(() => {
     if (!authoritativeState) return;
     const authoritativeWorkspaceIds = new Set(
@@ -366,6 +434,7 @@ export function AppShell() {
     rebaseIncomingState,
     activateRouteTarget,
     describeError: describeActionError,
+    onClipboard: handleIncomingClipboard,
   });
 
   const activeWorkspace = useMemo(
@@ -1621,6 +1690,17 @@ export function AppShell() {
         keywords: ["url", "share", "link"],
       },
       {
+        id: "copy-wmux-buffer",
+        title: "Copy wmux clipboard buffer",
+        subtitle: clipboardState.item
+          ? `${formatBytes(utf8ByteLength(clipboardState.item.text))}${clipboardState.status === "blocked" ? " — browser blocked auto-copy" : " from wmux-copy"}`
+          : "No active wmux-copy buffer",
+        section: "Actions",
+        disabled: !clipboardState.item,
+        run: copyWmuxClipboard,
+        keywords: ["clipboard", "copy", "wclip", "pipe"],
+      },
+      {
         id: "toggle-sidebar",
         title: sidebarCollapsed ? "Show sidebar" : "Hide sidebar",
         subtitle: "Toggle workspace and host navigation",
@@ -1847,6 +1927,8 @@ export function AppShell() {
     zoomedTabId,
     activeTab,
     activeWorkspace,
+    clipboardState,
+    copyWmuxClipboard,
     useAutomaticWorkspaceName,
     useAutomaticTabName,
     requestTerminalFocus,
@@ -2121,6 +2203,13 @@ export function AppShell() {
             targetLabel={selectedMachine?.name ?? targetMachineId}
             canCreate={Boolean(selectedMachine?.reachable)}
             canCopyLink={Boolean(activeWorkspace && activeTab)}
+            canCopyClipboard={Boolean(clipboardState.item)}
+            clipboardAttention={clipboardState.status === "blocked"}
+            clipboardTitle={
+              clipboardState.item
+                ? `${clipboardState.status === "blocked" ? "Click to copy wmux clipboard buffer" : "Copy wmux clipboard buffer"} (${formatBytes(utf8ByteLength(clipboardState.item.text))})`
+                : undefined
+            }
             canOpenStream={canOpenStream}
             streamLive={Boolean(activeStream?.live)}
             streamViewerCount={activeStream?.viewerCount ?? 0}
@@ -2135,6 +2224,7 @@ export function AppShell() {
             onToggleActivity={() => setActivityOpen((value) => !value)}
             onOpenStream={() => setStreamOpen(true)}
             onCopyLink={copyActiveLink}
+            onCopyClipboard={copyWmuxClipboard}
             onEnableNotifications={enableBrowserNotifications}
             onMarkRead={markWorkspaceRead}
           />
@@ -2516,6 +2606,8 @@ const formatDuration = (startedAt: string, completedAt: string): string => {
   if (elapsedMs < 1000) return `${elapsedMs}ms`;
   return `${(elapsedMs / 1000).toFixed(elapsedMs < 10_000 ? 1 : 0)}s`;
 };
+
+const utf8ByteLength = (text: string): number => new TextEncoder().encode(text).length;
 
 const formatBytes = (bytes: number): string => {
   if (bytes < 1024) return `${bytes} B`;
