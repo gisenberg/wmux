@@ -1967,6 +1967,8 @@ test("Antigravity (agy) installer manages only the wmux entry in ~/.gemini/confi
     assert.match(first.stdout, /Installed Antigravity \(agy\) hooks/);
     const installed = JSON.parse(fs.readFileSync(hooksPath, "utf8")) as Record<string, any>;
     assert.ok(installed["custom-guard"], "unrelated user hooks must be preserved");
+    assert.equal(installed.wmux.SessionStart[0].type, "command");
+    assert.match(installed.wmux.SessionStart[0].command, /wmux-agent-event --agent agy --agy-hook$/);
     assert.equal(installed.wmux.PreInvocation[0].type, "command");
     assert.match(installed.wmux.PreInvocation[0].command, /wmux-agent-event --agent agy --agy-hook$/);
     assert.match(installed.wmux.Stop[0].command, /wmux-agent-event --agent agy --agy-hook$/);

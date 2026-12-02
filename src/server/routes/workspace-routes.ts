@@ -446,7 +446,14 @@ export const workspaceRoutes: readonly ApiRoute[] = [
         paneId?: string;
         descriptor?: string;
         tabOnlyIfMultiple?: boolean;
+        exact?: boolean;
       };
+      if (body.exact !== undefined && typeof body.exact !== "boolean") {
+        throw new HttpError(400, "invalid_auto_title_exact");
+      }
+      if (body.exact === true && !isValidTitle(body.title)) {
+        throw new HttpError(400, "invalid_title");
+      }
       if (body.paneId !== undefined) {
         if (!body.tabId) throw new HttpError(400, "auto_title_pane_requires_tab");
         const source = deps.state.findPaneContext(body.paneId);
@@ -477,6 +484,7 @@ export const workspaceRoutes: readonly ApiRoute[] = [
         sourcePaneId: body.paneId,
         descriptor: body.descriptor,
         tabOnlyIfMultiple: body.tabOnlyIfMultiple,
+        exact: body.exact === true,
       });
       sendJson(200, { ...result, state: deps.currentPayload() });
     },

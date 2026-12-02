@@ -403,6 +403,110 @@ test("auto-title route validates exact pane ownership and rejects ambiguous lega
   });
 });
 
+test("auto-title route supports exact native-name mirroring with validation and manual pin preservation", async () => {
+  const machines: MachineConfig[] = [{ id: "local", name: "Local", kind: "local" }];
+  await withServer(machines, async (baseUrl) => {
+    const created = await postWorkspace(baseUrl, { machineId: "local" });
+    const initial = await created.json() as {
+      workspace: { id: string; activeTabId: string; tabs: Array<{ panes: Array<{ id: string }> }> };
+    };
+    const workspaceId = initial.workspace.id;
+    const tabId = initial.workspace.activeTabId;
+    const paneId = initial.workspace.tabs[0].panes[0].id;
+    const postAutoTitle = (body: object) => fetch(
+      `${baseUrl}/api/workspaces/${workspaceId}/auto-title`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      },
+    );
+
+    const exactTitle = "Refactor Auth & Billing Pipeline — Investigate Timeout (v2.1)?";
+    const applied = await postAutoTitle({
+      title: exactTitle,
+      tabId,
+      paneId,
+      tabOnlyIfMultiple: false,
+      exact: true,
+    });
+    assert.equal(applied.status, 200);
+    const appliedPayload = await applied.json() as {
+      workspace: { name: string; nameSource: string };
+      tab: { title: string; titleSource: string };
+      workspaceApplied: boolean;
+      tabApplied: boolean;
+    };
+    assert.equal(appliedPayload.workspace.name, exactTitle);
+    assert.equal(appliedPayload.workspace.nameSource, "auto");
+    assert.equal(appliedPayload.tab.title, exactTitle);
+    assert.equal(appliedPayload.tab.titleSource, "auto");
+    assert.equal(appliedPayload.workspaceApplied, true);
+    assert.equal(appliedPayload.tabApplied, true);
+
+    const badExact = await postAutoTitle({ title: exactTitle, tabId, paneId, exact: "yes" });
+    assert.equal(badExact.status, 400);
+    assert.deepEqual(await badExact.json(), { error: "invalid_auto_title_exact" });
+
+    const controlChar = await postAutoTitle({ title: "Bad\ntitle", tabId, paneId, exact: true });
+    assert.equal(controlChar.status, 400);
+    assert.deepEqual(await controlChar.json(), { error: "invalid_title" });
+
+    // Manual workspace pin survives exact auto-title updates; tab still updates independently.
+    const pin = await fetch(`${baseUrl}/api/workspaces/${workspaceId}/title`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ title: "Pinned sidebar" }),
+    });
+    assert.equal(pin.status, 200);
+
+    const renamedTitle = "Renamed Native Title.";
+    const whilePinned = await postAutoTitle({
+      title: renamedTitle,
+      tabId,
+      paneId,
+      tabOnlyIfMultiple: false,
+      exact: true,
+    });
+    assert.equal(whilePinned.status, 200);
+    const pinnedPayload = await whilePinned.json() as {
+      workspace: { name: string; nameSource: string };
+      tab: { title: string; titleSource: string };
+      workspaceApplied: boolean;
+      tabApplied: boolean;
+    };
+    assert.equal(pinnedPayload.workspace.name, "Pinned sidebar");
+    assert.equal(pinnedPayload.workspace.nameSource, "user");
+    assert.equal(pinnedPayload.workspaceApplied, false);
+    assert.equal(pinnedPayload.tab.title, renamedTitle);
+    assert.equal(pinnedPayload.tabApplied, true);
+
+    // Unpinning converges on the next auto-title sample.
+    const unpin = await fetch(`${baseUrl}/api/workspaces/${workspaceId}/title`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ clear: true }),
+    });
+    assert.equal(unpin.status, 200);
+
+    const afterUnpin = await postAutoTitle({
+      title: renamedTitle,
+      tabId,
+      paneId,
+      tabOnlyIfMultiple: false,
+      exact: true,
+    });
+    assert.equal(afterUnpin.status, 200);
+    const unpinnedPayload = await afterUnpin.json() as {
+      workspace: { name: string; nameSource: string };
+      workspaceApplied: boolean;
+    };
+    assert.equal(unpinnedPayload.workspace.name, renamedTitle);
+    assert.equal(unpinnedPayload.workspace.nameSource, "auto");
+    assert.equal(unpinnedPayload.workspaceApplied, true);
+  });
+});
+
 test("workspace creation reports when no machine target exists", async () => {
   await withServer([], async (baseUrl) => {
     const response = await postWorkspace(baseUrl);

@@ -26,6 +26,15 @@ const agentEventEnv = (home: string, values: NodeJS.ProcessEnv = {}): NodeJS.Pro
     "WMUX_BROWSER_AUTH_MODE",
     "WMUX_TOKEN",
     "WMUX_TOKEN_PATH",
+    "WMUX_WORKSPACE_ID",
+    "WMUX_TAB_ID",
+    "WMUX_PANE_ID",
+    "WMUX_AGY_OBSERVER_RUNTIME_DIR",
+    "WMUX_AGY_OBSERVER_DISABLE",
+    "ANTIGRAVITY_LS_ADDRESS",
+    "ANTIGRAVITY_CSRF_TOKEN",
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "ANTIGRAVITY_APP_DATA_DIR",
   ]) delete environment[key];
   return Object.assign(environment, values);
 };
@@ -681,6 +690,11 @@ test("Antigravity (agy) hook emits valid JSON and maps PreInvocation, Stop, and 
 
     await invoke({
       hookEventName: "PreInvocation",
+      lastUserInput: "Please add Antigravity hooks",
+      transcriptPath,
+    });
+    await invoke({
+      hookEventName: "PreInvocation",
       invocationNum: 1,
       lastUserInput: "Please add Antigravity hooks",
       transcriptPath,
@@ -720,7 +734,7 @@ test("Antigravity (agy) hook emits valid JSON and maps PreInvocation, Stop, and 
         {
           agent: "agy",
           status: "running",
-          title: "add Antigravity hooks",
+          title: "",
           summary: "agy running",
           message: undefined,
           coalesce: undefined,
@@ -728,7 +742,15 @@ test("Antigravity (agy) hook emits valid JSON and maps PreInvocation, Stop, and 
         {
           agent: "agy",
           status: "running",
-          title: "add Antigravity hooks",
+          title: "",
+          summary: "agy running",
+          message: undefined,
+          coalesce: true,
+        },
+        {
+          agent: "agy",
+          status: "running",
+          title: "",
           summary: "agy running",
           message: undefined,
           coalesce: true,
@@ -736,7 +758,7 @@ test("Antigravity (agy) hook emits valid JSON and maps PreInvocation, Stop, and 
         {
           agent: "agy",
           status: "completed",
-          title: "add Antigravity hooks",
+          title: "",
           summary: "Antigravity hooks are ready.",
           message: "Antigravity hooks are ready.\nAll tests pass.",
           coalesce: undefined,
@@ -760,6 +782,260 @@ test("Antigravity (agy) hook emits valid JSON and maps PreInvocation, Stop, and 
       ],
     );
   } finally {
+    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Antigravity (agy) hook mirrors native ConversationService titles like Codex and skips prompt fallback and subagents", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wmux-agy-native-ls-"));
+  const wmuxEvents: Array<Record<string, unknown>> = [];
+  const autoTitles: Array<{ path: string; body: Record<string, unknown> }> = [];
+  const wmuxServer = http.createServer((request, response) => {
+    const chunks: Buffer[] = [];
+    request.on("data", (chunk) => chunks.push(chunk));
+    request.on("end", () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+      if (request.url?.endsWith("/auto-title")) {
+        autoTitles.push({ path: request.url, body });
+        response.writeHead(200, { "content-type": "application/json" }).end("{}");
+      } else {
+        wmuxEvents.push(body);
+        response.writeHead(201, { "content-type": "application/json" }).end("{}");
+      }
+    });
+  });
+
+  const conversations: Record<string, Record<string, unknown>> = {
+    "conv-root-named": {
+      id: "conv-root-named",
+      metadata: { rootConversationId: "conv-root-named" },
+      annotations: { title: "Native Antigravity Title — Full & Exact (v2)?" },
+      state: { summary: "raw prompt text that must not be mirrored" },
+    },
+    "conv-root-unnamed": {
+      id: "conv-root-unnamed",
+      metadata: { rootConversationId: "conv-root-unnamed" },
+      annotations: {},
+      state: { summary: "raw prompt text that must not be mirrored" },
+    },
+    "conv-child": {
+      id: "conv-child",
+      metadata: { parentConversationId: "conv-root-named", rootConversationId: "conv-root-named" },
+      annotations: { title: "Subagent Task Title" },
+    },
+  };
+  const lsServer = http.createServer((request, response) => {
+    if (request.headers["x-antigravity-csrf-token"] !== "csrf-test-token") {
+      response.writeHead(403).end();
+      return;
+    }
+    const chunks: Buffer[] = [];
+    request.on("data", (chunk) => chunks.push(chunk));
+    request.on("end", () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { conversationId?: string };
+      const record = body.conversationId ? conversations[body.conversationId] : undefined;
+      if (!record) {
+        response.writeHead(404).end("{}");
+        return;
+      }
+      response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(record));
+    });
+  });
+
+  try {
+    await new Promise<void>((resolve) => wmuxServer.listen(0, "127.0.0.1", resolve));
+    await new Promise<void>((resolve) => lsServer.listen(0, "127.0.0.1", resolve));
+    const wmuxAddr = wmuxServer.address();
+    const lsAddr = lsServer.address();
+    assert.ok(wmuxAddr && typeof wmuxAddr === "object");
+    assert.ok(lsAddr && typeof lsAddr === "object");
+
+    const invoke = async (payload: Record<string, unknown>) => {
+      const result = await runAgentEvent(
+        ["--url", `http://127.0.0.1:${wmuxAddr.port}`, "--agent", "agy", "--agy-hook"],
+        agentEventEnv(dir, {
+          WMUX_WORKSPACE_ID: "ws-agy-1",
+          WMUX_TAB_ID: "tab-agy-1",
+          WMUX_PANE_ID: "pane-agy-1",
+          ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${lsAddr.port}`,
+          ANTIGRAVITY_CSRF_TOKEN: "csrf-test-token",
+          WMUX_AGY_OBSERVER_DISABLE: "1",
+          HOOK_INPUT: JSON.stringify(payload),
+        }),
+      );
+      assert.equal(result.stdout.trim(), "{}");
+    };
+
+    // Named root conversation mirrors exact native title via /auto-title, leaves event title empty.
+    await invoke({
+      hookEventName: "PreInvocation",
+      conversationId: "conv-root-named",
+      lastUserInput: "Please ignore this raw prompt text",
+    });
+    assert.equal(autoTitles.length, 1);
+    assert.equal(autoTitles[0].path, "/api/workspaces/ws-agy-1/auto-title");
+    assert.deepEqual(autoTitles[0].body, {
+      title: "Native Antigravity Title — Full & Exact (v2)?",
+      tabId: "tab-agy-1",
+      paneId: "pane-agy-1",
+      tabOnlyIfMultiple: false,
+      exact: true,
+    });
+    assert.equal(wmuxEvents.length, 1);
+    assert.equal(wmuxEvents[0].status, "running");
+    assert.equal(wmuxEvents[0].title, "");
+
+    // Unnamed root conversation leaves existing wmux title unchanged (no /auto-title, empty event title).
+    await invoke({
+      hookEventName: "PreInvocation",
+      conversationId: "conv-root-unnamed",
+      lastUserInput: "Do not mirror this raw prompt",
+    });
+    assert.equal(autoTitles.length, 1);
+    assert.equal(wmuxEvents.length, 2);
+    assert.equal(wmuxEvents[1].title, "");
+
+    // Subagent conversation is ignored completely (no /auto-title and no parent-pane event).
+    await invoke({
+      hookEventName: "Stop",
+      terminationReason: "NO_TOOL_CALL",
+      conversationId: "conv-child",
+      lastUserInput: "Subagent work",
+    });
+    assert.equal(autoTitles.length, 1);
+    assert.equal(wmuxEvents.length, 2);
+
+    // SessionStart mirrors an existing resumed conversation's title without emitting a fake running/completed event.
+    await invoke({
+      hookEventName: "SessionStart",
+      conversationId: "conv-root-named",
+    });
+    assert.equal(autoTitles.length, 2);
+    assert.equal(autoTitles[1].body.title, "Native Antigravity Title — Full & Exact (v2)?");
+    assert.equal(wmuxEvents.length, 2);
+  } finally {
+    await new Promise<void>((resolve, reject) => wmuxServer.close((error) => error ? reject(error) : resolve()));
+    await new Promise<void>((resolve, reject) => lsServer.close((error) => error ? reject(error) : resolve()));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Antigravity (agy) hook falls back to annotations pbtxt and background observer mirrors async generation and renames", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wmux-agy-observer-"));
+  const appDataDir = path.join(dir, "antigravity-cli");
+  const annotationsDir = path.join(appDataDir, "annotations");
+  const observerDir = path.join(dir, "observer-runtime");
+  fs.mkdirSync(annotationsDir, { recursive: true });
+  fs.mkdirSync(observerDir, { recursive: true, mode: 0o700 });
+
+  let statusCode = 200;
+  const titlesSeen: string[] = [];
+  const server = http.createServer((request, response) => {
+    const chunks: Buffer[] = [];
+    request.on("data", (chunk) => chunks.push(chunk));
+    request.on("end", () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+      if (request.url?.endsWith("/auto-title")) {
+        if (typeof body.title === "string") titlesSeen.push(body.title);
+        response.writeHead(statusCode, { "content-type": "application/json" }).end("{}");
+      } else {
+        response.writeHead(201, { "content-type": "application/json" }).end("{}");
+      }
+    });
+  });
+
+  const waitFor = async (predicate: () => boolean, timeoutMs = 4000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (predicate()) return;
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    }
+    throw new Error(`Timed out waiting for condition; titlesSeen=${JSON.stringify(titlesSeen)}`);
+  };
+
+  try {
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    assert.ok(address && typeof address === "object");
+
+    const baseEnv = agentEventEnv(dir, {
+      WMUX_WORKSPACE_ID: "ws-obs-1",
+      WMUX_TAB_ID: "tab-obs-1",
+      WMUX_PANE_ID: "pane-obs-1",
+      WMUX_AGY_OBSERVER_RUNTIME_DIR: observerDir,
+      WMUX_AGY_OBSERVER_FAST_INTERVAL_MS: "50",
+      WMUX_AGY_OBSERVER_INTERVAL_MS: "80",
+      WMUX_AGY_OBSERVER_FAST_WINDOW_MS: "500",
+      WMUX_AGY_OBSERVER_LIFETIME_MS: "15000",
+    });
+
+    const convId = "conv-async-pbtxt";
+    const artifactDir = path.join(appDataDir, "brain", convId);
+    fs.mkdirSync(artifactDir, { recursive: true });
+    const pbtxtPath = path.join(annotationsDir, `${convId}.pbtxt`);
+
+    // 1. First prompt fires before annotations/<id>.pbtxt exists -> no title posted yet, observer starts.
+    const first = await runAgentEvent(
+      ["--url", `http://127.0.0.1:${address.port}`, "--agent", "agy", "--agy-hook"],
+      {
+        ...baseEnv,
+        HOOK_INPUT: JSON.stringify({
+          hookEventName: "PreInvocation",
+          conversationId: convId,
+          artifactDirectoryPath: artifactDir,
+          lastUserInput: "Ignore this prompt text",
+        }),
+      },
+    );
+    assert.equal(first.stdout.trim(), "{}");
+    assert.equal(titlesSeen.length, 0);
+
+    // 2. Antigravity writes annotations/<id>.pbtxt asynchronously (including UTF-8 octal escape + quotes).
+    fs.writeFileSync(
+      pbtxtPath,
+      'nested { title: "ignored nested" }\ntitle:"Async \\342\\200\\224 \\"Quoted\\" Title"\n',
+      "utf8",
+    );
+    await waitFor(() => titlesSeen.includes('Async — "Quoted" Title'));
+
+    // 3. Re-invoking hook for the same conversation keeps the single observer (generation unchanged).
+    const stateFiles = fs.readdirSync(observerDir).filter((entry) => entry.endsWith(".json"));
+    assert.equal(stateFiles.length, 1);
+    const generationBefore = (JSON.parse(
+      fs.readFileSync(path.join(observerDir, stateFiles[0]), "utf8"),
+    ) as { generation: string }).generation;
+    await runAgentEvent(
+      ["--url", `http://127.0.0.1:${address.port}`, "--agent", "agy", "--agy-hook"],
+      {
+        ...baseEnv,
+        HOOK_INPUT: JSON.stringify({
+          hookEventName: "PreInvocation",
+          invocationNum: 1,
+          conversationId: convId,
+          artifactDirectoryPath: artifactDir,
+          lastUserInput: "Second turn prompt",
+        }),
+      },
+    );
+    const generationAfter = (JSON.parse(
+      fs.readFileSync(path.join(observerDir, stateFiles[0]), "utf8"),
+    ) as { generation: string }).generation;
+    assert.equal(generationAfter, generationBefore);
+
+    // 4. Subsequent idle rename in pbtxt is mirrored automatically.
+    fs.writeFileSync(pbtxtPath, 'title:"Renamed While Idle."\n', "utf8");
+    await waitFor(() => titlesSeen.includes("Renamed While Idle."));
+
+    // 5. Unchanged title is reapplied so wmux unpinning converges without another rename.
+    const countAfterRename = titlesSeen.filter((t) => t === "Renamed While Idle.").length;
+    await waitFor(() => titlesSeen.filter((t) => t === "Renamed While Idle.").length >= countAfterRename + 1);
+
+    // 6. Terminal 404 (pane closed) causes observer to exit cleanly and remove its state file.
+    statusCode = 404;
+    await waitFor(() => fs.readdirSync(observerDir).filter((entry) => entry.endsWith(".json")).length === 0);
+  } finally {
+    statusCode = 404;
     await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
     fs.rmSync(dir, { recursive: true, force: true });
   }

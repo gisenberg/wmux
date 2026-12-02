@@ -321,6 +321,13 @@ const installPrimeAgent = () => {
 const agyHooksPath = () => path.join(os.homedir(), ".gemini", "config", "hooks.json");
 
 const agyHookSpec = () => ({
+  SessionStart: [
+    {
+      type: "command",
+      command: agyHookCommand,
+      timeout: 15,
+    },
+  ],
   PreInvocation: [
     {
       type: "command",
@@ -340,7 +347,7 @@ const agyHookSpec = () => ({
 const isAgyHooksInstalled = (hooksConfig) => {
   const wmux = hooksConfig?.wmux;
   if (!wmux || typeof wmux !== "object" || Array.isArray(wmux)) return false;
-  return ["PreInvocation", "Stop"].every((eventName) =>
+  return ["SessionStart", "PreInvocation", "Stop"].every((eventName) =>
     Array.isArray(wmux[eventName])
     && wmux[eventName].some((handler) =>
       handler && typeof handler === "object"
