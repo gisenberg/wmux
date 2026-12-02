@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -440,7 +441,83 @@ def fetch_agy_conversation_via_ls(conversation_id, ls_address, csrf_token):
     return "root", (title if is_valid_exact_title(title) else None)
 
 
-def read_agy_native_title(conversation_id, app_data_dir="", ls_address="", csrf_token=""):
+def is_agy_subagent_in_db(conversation_id, app_data_dir):
+    if not _AGY_CONVERSATION_ID_RE.fullmatch(conversation_id or ""):
+        return None
+    base_dir = app_data_dir or os.path.expanduser("~/.gemini/antigravity-cli")
+    db_path = os.path.join(base_dir, "conversation_summaries.db")
+    try:
+        st = os.lstat(db_path)
+        if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+            return None
+    except OSError:
+        return None
+    uri = f"file:{urllib.parse.quote(os.path.abspath(db_path), safe='/')}?mode=ro"
+    con = None
+    try:
+        con = sqlite3.connect(uri, uri=True, timeout=0.2)
+        try:
+            row = con.execute(
+                "SELECT parent_conversation_id, nesting_depth FROM conversation_summaries WHERE conversation_id = ? LIMIT 1",
+                (conversation_id,),
+            ).fetchone()
+            if row is not None:
+                parent_id = str(row[0] or "").strip()
+                depth = row[1] if isinstance(row[1], int) else 0
+                return bool(parent_id) or depth > 0
+        except sqlite3.Error:
+            pass
+        try:
+            prow = con.execute(
+                "SELECT parent_id FROM conversation_parents WHERE conversation_id = ? LIMIT 1",
+                (conversation_id,),
+            ).fetchone()
+            if prow is not None and str(prow[0] or "").strip():
+                return True
+        except sqlite3.Error:
+            pass
+    except sqlite3.Error:
+        return None
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except sqlite3.Error:
+                pass
+    return None
+
+
+def is_agy_subagent_in_transcript(transcript_path):
+    if not transcript_path:
+        return False
+    try:
+        st = os.lstat(transcript_path)
+        if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+            return False
+        with open(transcript_path, "r", encoding="utf-8", errors="replace") as handle:
+            first_line = handle.readline(65536)
+    except OSError:
+        return False
+    if not first_line:
+        return False
+    try:
+        entry = json.loads(first_line)
+    except json.JSONDecodeError:
+        return False
+    if not isinstance(entry, dict):
+        return False
+    if (
+        entry.get("step_index") == 0
+        and entry.get("source") == "SYSTEM"
+        and entry.get("type") == "SYSTEM_MESSAGE"
+    ):
+        content = str(entry.get("content") or "")
+        if "[Message]" in content and "sender=" in content:
+            return True
+    return False
+
+
+def read_agy_native_title(conversation_id, app_data_dir="", ls_address="", csrf_token="", transcript_path=""):
     if not _AGY_CONVERSATION_ID_RE.fullmatch(conversation_id or ""):
         return "invalid", None
     if ls_address and csrf_token:
@@ -448,6 +525,11 @@ def read_agy_native_title(conversation_id, app_data_dir="", ls_address="", csrf_
         if kind in ("root", "child"):
             return kind, title
     base_dir = app_data_dir or os.path.expanduser("~/.gemini/antigravity-cli")
+    db_is_child = is_agy_subagent_in_db(conversation_id, base_dir)
+    if db_is_child is True:
+        return "child", None
+    if db_is_child is None and is_agy_subagent_in_transcript(transcript_path):
+        return "child", None
     annotations_dir = os.path.join(base_dir, "annotations")
     pbtxt_path = os.path.join(annotations_dir, f"{conversation_id}.pbtxt")
     try:
@@ -991,6 +1073,12 @@ def main():
             or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
             or ""
         ).strip()
+        agy_transcript_path = str(
+            args.transcript
+            or hook_input.get("transcriptPath")
+            or hook_input.get("transcript_path")
+            or ""
+        ).strip()
         app_data_dir = resolve_agy_app_data_dir(hook_input)
         ls_address = _wmux_env("ANTIGRAVITY_LS_ADDRESS")
         csrf_token = _wmux_env("ANTIGRAVITY_CSRF_TOKEN")
@@ -1002,9 +1090,12 @@ def main():
                 app_data_dir=app_data_dir,
                 ls_address=ls_address,
                 csrf_token=csrf_token,
+                transcript_path=agy_transcript_path,
             )
             if agy_kind == "child":
                 return finish(0)
+        elif is_agy_subagent_in_transcript(agy_transcript_path):
+            return finish(0)
         if not args.no_title and args.workspace and args.tab and args.pane:
             if agy_native_title is not None:
                 try:
@@ -1169,6 +1260,13 @@ def main():
             elif termination_reason == "USER_CANCELED":
                 status = "interrupted"
                 summary = "agy interrupted"
+            elif hook_input.get("fullyIdle") is False:
+                # Parent yielded while background tasks or subagents are still active.
+                # Keep the pane in running state and suppress premature completion notifications.
+                status = "running"
+                summary = "agy running"
+                message = ""
+                agy_coalesce = True
             else:
                 status = "completed"
                 summary = summary or "agy completed"
