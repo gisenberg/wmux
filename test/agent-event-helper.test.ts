@@ -1040,3 +1040,120 @@ test("Antigravity (agy) hook falls back to annotations pbtxt and background obse
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("Antigravity (agy) hook reports waiting on ask_question PreToolUse and restores running on PostToolUse", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wmux-agy-waiting-"));
+  const captured: Array<Record<string, unknown>> = [];
+  const server = http.createServer((request, response) => {
+    const chunks: Buffer[] = [];
+    request.on("data", (chunk) => chunks.push(chunk));
+    request.on("end", () => {
+      captured.push(JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>);
+      response.writeHead(201, { "content-type": "application/json" }).end("{}");
+    });
+  });
+
+  try {
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    assert.ok(address && typeof address === "object");
+
+    const baseEnv = agentEventEnv(dir, {
+      WMUX_WORKSPACE_ID: "ws-agy-wait",
+      WMUX_TAB_ID: "tab-agy-wait",
+      WMUX_PANE_ID: "pane-agy-wait",
+      WMUX_AGY_OBSERVER_DISABLE: "1",
+    });
+
+    // Outside wmux, PreToolUse still returns {"decision": "allow"} so ask_question is never broken.
+    const noContextPre = await runAgentEvent(
+      ["--agent", "agy", "--agy-hook"],
+      agentEventEnv(dir, {
+        HOOK_INPUT: JSON.stringify({
+          hookEventName: "PreToolUse",
+          toolCall: { id: "tool_1", name: "ask_question", args: {} },
+        }),
+      }),
+    );
+    assert.deepEqual(JSON.parse(noContextPre.stdout.trim()), { decision: "allow" });
+    assert.equal(captured.length, 0);
+
+    // Non-ask_question PreToolUse returns {"decision": "allow"} without emitting waiting.
+    const otherPre = await runAgentEvent(
+      ["--url", `http://127.0.0.1:${address.port}`, "--agent", "agy", "--agy-hook"],
+      {
+        ...baseEnv,
+        HOOK_INPUT: JSON.stringify({
+          hookEventName: "PreToolUse",
+          toolCall: { id: "tool_2", name: "read_file", args: { Path: "/tmp/a" } },
+        }),
+      },
+    );
+    assert.deepEqual(JSON.parse(otherPre.stdout.trim()), { decision: "allow" });
+    assert.equal(captured.length, 0);
+
+    // ask_question PreToolUse emits waiting + attentionReason=input with question summary and returns {"decision": "allow"}.
+    const askPre = await runAgentEvent(
+      ["--url", `http://127.0.0.1:${address.port}`, "--agent", "agy", "--agy-hook"],
+      {
+        ...baseEnv,
+        HOOK_INPUT: JSON.stringify({
+          hookEventName: "PreToolUse",
+          toolCall: {
+            id: "tool_3",
+            name: "ask_question",
+            args: {
+              questions: [{ question: "Deploy to production now?", options: ["Yes", "No"] }],
+            },
+          },
+        }),
+      },
+    );
+    assert.deepEqual(JSON.parse(askPre.stdout.trim()), { decision: "allow" });
+
+    // ask_question PostToolUse transitions back to running (non-coalesced) and returns {}.
+    const askPost = await runAgentEvent(
+      ["--url", `http://127.0.0.1:${address.port}`, "--agent", "agy", "--agy-hook"],
+      {
+        ...baseEnv,
+        HOOK_INPUT: JSON.stringify({
+          hookEventName: "PostToolUse",
+          toolCall: { id: "tool_3", name: "ask_question", args: {} },
+        }),
+      },
+    );
+    assert.equal(askPost.stdout.trim(), "{}");
+
+    assert.deepEqual(
+      captured.map(({ agent, status, attentionReason, title, summary, coalesce }) => ({
+        agent,
+        status,
+        attentionReason,
+        title,
+        summary,
+        coalesce,
+      })),
+      [
+        {
+          agent: "agy",
+          status: "waiting",
+          attentionReason: "input",
+          title: "",
+          summary: "Deploy to production now?",
+          coalesce: undefined,
+        },
+        {
+          agent: "agy",
+          status: "running",
+          attentionReason: undefined,
+          title: "",
+          summary: "agy running",
+          coalesce: undefined,
+        },
+      ],
+    );
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

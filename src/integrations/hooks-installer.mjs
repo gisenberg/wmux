@@ -334,6 +334,30 @@ const agyHookSpec = () => ({
       timeout: 15,
     },
   ],
+  PreToolUse: [
+    {
+      matcher: "ask_question",
+      hooks: [
+        {
+          type: "command",
+          command: agyHookCommand,
+          timeout: 15,
+        },
+      ],
+    },
+  ],
+  PostToolUse: [
+    {
+      matcher: "ask_question",
+      hooks: [
+        {
+          type: "command",
+          command: agyHookCommand,
+          timeout: 15,
+        },
+      ],
+    },
+  ],
   Stop: [
     {
       type: "command",
@@ -343,15 +367,28 @@ const agyHookSpec = () => ({
   ],
 });
 
+const isAgyCommandHandler = (handler) =>
+  Boolean(
+    handler
+    && typeof handler === "object"
+    && (handler.type === undefined || handler.type === "command")
+    && handler.command === agyHookCommand,
+  );
+
 const isAgyHooksInstalled = (hooksConfig) => {
   const wmux = hooksConfig?.wmux;
   if (!wmux || typeof wmux !== "object" || Array.isArray(wmux)) return false;
-  return ["SessionStart", "PreInvocation", "Stop"].every((eventName) =>
+  const flatInstalled = ["SessionStart", "PreInvocation", "Stop"].every((eventName) =>
+    Array.isArray(wmux[eventName]) && wmux[eventName].some(isAgyCommandHandler),
+  );
+  if (!flatInstalled) return false;
+  return ["PreToolUse", "PostToolUse"].every((eventName) =>
     Array.isArray(wmux[eventName])
-    && wmux[eventName].some((handler) =>
-      handler && typeof handler === "object"
-      && (handler.type === undefined || handler.type === "command")
-      && handler.command === agyHookCommand),
+    && wmux[eventName].some((group) =>
+      group && typeof group === "object"
+      && group.matcher === "ask_question"
+      && Array.isArray(group.hooks)
+      && group.hooks.some(isAgyCommandHandler)),
   );
 };
 
