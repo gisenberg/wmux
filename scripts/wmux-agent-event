@@ -945,9 +945,14 @@ def main():
     explicit_url = args.url if any(arg == "--url" or arg.startswith("--url=") for arg in sys.argv[1:]) else ""
     target_url = args.url
 
+    hook_event = ""
+
     def finish(code=0):
         if args.agy_hook:
-            print("{}", flush=True)
+            # Antigravity PreToolUse hooks require a "decision" field on stdout;
+            # "allow" delegates to the next hook or default policy without
+            # bypassing permission prompts.
+            print('{"decision": "allow"}' if hook_event == "PreToolUse" else "{}", flush=True)
         return code
 
     if args.codex_reconcile:
@@ -964,15 +969,21 @@ def main():
             return 0
         return run_agy_name_observer(data if isinstance(data, dict) else {})
 
+    hook_input = {}
+    if args.agy_hook:
+        hook_input = read_hook_input()
+        hook_event = str(hook_input.get("hook_event_name") or hook_input.get("hookEventName") or "")
+
     if not args.force and not args.pane and not args.workspace:
         return finish(0)
 
-    hook_input = (
-        read_hook_input()
-        if args.claude_hook or args.codex_hook or args.opencode_hook or args.prime_agent_hook or args.agy_hook
-        else {}
-    )
-    hook_event = str(hook_input.get("hook_event_name") or hook_input.get("hookEventName") or "")
+    if not args.agy_hook:
+        hook_input = (
+            read_hook_input()
+            if args.claude_hook or args.codex_hook or args.opencode_hook or args.prime_agent_hook
+            else {}
+        )
+        hook_event = str(hook_input.get("hook_event_name") or hook_input.get("hookEventName") or "")
 
     if args.agy_hook:
         conversation_id = str(
@@ -1114,6 +1125,7 @@ def main():
             status = "completed"
             summary = summary or "prime-agent completed"
     agy_coalesce = False
+    agy_attention_reason = ""
     if args.agy_hook:
         if hook_event == "PreInvocation":
             status = "running"
@@ -1124,6 +1136,30 @@ def main():
             # invocation and emits 1+ on subsequent tool-loop invocations in the same turn).
             if isinstance(invocation_num, int) and not isinstance(invocation_num, bool) and invocation_num > 0:
                 agy_coalesce = True
+        elif hook_event == "PreToolUse":
+            tool_call = hook_input.get("toolCall") if isinstance(hook_input.get("toolCall"), dict) else {}
+            tool_name = str(tool_call.get("name") or "")
+            if tool_name != "ask_question":
+                return finish(0)
+            tool_args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
+            questions = tool_args.get("questions") if isinstance(tool_args.get("questions"), list) else []
+            first_question = (
+                clean_text(questions[0].get("question") or "", 120)
+                if questions and isinstance(questions[0], dict) and isinstance(questions[0].get("question"), str)
+                else ""
+            )
+            status = "waiting"
+            summary = first_question or "agy waiting for input"
+            message = ""
+            agy_attention_reason = "input"
+        elif hook_event == "PostToolUse":
+            tool_call = hook_input.get("toolCall") if isinstance(hook_input.get("toolCall"), dict) else {}
+            tool_name = str(tool_call.get("name") or "")
+            if tool_name != "ask_question":
+                return finish(0)
+            status = "running"
+            summary = "agy running"
+            message = ""
         elif hook_event == "Stop":
             termination_reason = str(hook_input.get("terminationReason") or "")
             stop_error = clean_text(hook_input.get("error") if isinstance(hook_input.get("error"), str) else "", 500)
@@ -1152,6 +1188,8 @@ def main():
         payload["heartbeatActive"] = heartbeat_active
     if args.prime_agent_hook and hook_event in ("Question", "InputRequired"):
         payload["attentionReason"] = "input"
+    elif agy_attention_reason:
+        payload["attentionReason"] = agy_attention_reason
     if args.run_id:
         payload["runId"] = clean_text(args.run_id, 128)
     if message:

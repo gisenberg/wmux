@@ -76,6 +76,7 @@ export const eventIngestRoutes: readonly ApiRoute[] = [
         paneId: body.paneId,
         agent: body.agent,
         status: body.status,
+        attentionReason: body.attentionReason,
         heartbeatActive: body.heartbeatActive,
         title: body.title,
         summary: body.summary,
