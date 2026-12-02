@@ -723,7 +723,7 @@ function MobileAgentLaunchPanel({
         </span>
       </div>
       <div className="mobile-agent-launch-actions">
-        {(["codex", "claude", "prime-agent"] as const).map((agent) => (
+        {(["codex", "claude", "prime-agent", "agy"] as const).map((agent) => (
           <button
             key={agent}
             type="button"
@@ -1184,6 +1184,7 @@ const agentNameFromText = (value: string | undefined): AgentLauncher | undefined
   if (/\bcodex\b/.test(normalized)) return "codex";
   if (/\bclaude\b/.test(normalized)) return "claude";
   if (/\bprime[ -]agent\b/.test(normalized)) return "prime-agent";
+  if (/\bagy\b|\bantigravity\b/.test(normalized)) return "agy";
   return undefined;
 };
 
@@ -1191,6 +1192,7 @@ const agentLabel = (agent: AgentLauncher): string => ({
   codex: "Codex",
   claude: "Claude",
   "prime-agent": "Prime Agent",
+  agy: "Agy",
 }[agent]);
 
 export const formatComposerTextInput = (text: string, attachments: LocalSentAttachment[] = []): string => {

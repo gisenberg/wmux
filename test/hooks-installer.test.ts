@@ -1950,3 +1950,42 @@ test("generated OpenCode plugin forwards a complete top-level lifecycle", { skip
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test("Antigravity (agy) installer manages only the wmux entry in ~/.gemini/config/hooks.json", { skip: process.platform === "win32" }, async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "wmux-agy-hooks-"));
+  const hooks = path.join(repoRoot, "scripts", "wmux-hooks");
+  const hooksPath = path.join(home, ".gemini", "config", "hooks.json");
+  const env = { ...process.env, HOME: home };
+  fs.mkdirSync(path.dirname(hooksPath), { recursive: true });
+  fs.writeFileSync(hooksPath, JSON.stringify({
+    "custom-guard": {
+      PreToolUse: [{ matcher: "run_command", hooks: [{ type: "command", command: "./guard.sh" }] }],
+    },
+  }, null, 2) + "\n");
+  try {
+    const first = await execFileAsync(hooks, ["install", "agy"], { env });
+    assert.match(first.stdout, /Installed Antigravity \(agy\) hooks/);
+    const installed = JSON.parse(fs.readFileSync(hooksPath, "utf8")) as Record<string, any>;
+    assert.ok(installed["custom-guard"], "unrelated user hooks must be preserved");
+    assert.equal(installed.wmux.PreInvocation[0].type, "command");
+    assert.match(installed.wmux.PreInvocation[0].command, /wmux-agent-event --agent agy --agy-hook$/);
+    assert.match(installed.wmux.Stop[0].command, /wmux-agent-event --agent agy --agy-hook$/);
+
+    const second = await execFileAsync(hooks, ["install", "agy"], { env });
+    assert.match(second.stdout, /Already installed Antigravity \(agy\) hooks/);
+
+    const statusOut = JSON.parse((await execFileAsync(hooks, ["status"], { env })).stdout) as Record<string, unknown>;
+    assert.equal(statusOut.agy, "installed");
+    assert.equal(statusOut.agyHooksPath, hooksPath);
+
+    const removed = await execFileAsync(hooks, ["uninstall", "agy"], { env });
+    assert.match(removed.stdout, /Removed Antigravity \(agy\) wmux hooks/);
+    const afterUninstall = JSON.parse(fs.readFileSync(hooksPath, "utf8")) as Record<string, any>;
+    assert.equal(afterUninstall.wmux, undefined);
+    assert.ok(afterUninstall["custom-guard"], "unrelated user hooks must survive uninstall");
+    const statusAfter = JSON.parse((await execFileAsync(hooks, ["status"], { env })).stdout) as Record<string, unknown>;
+    assert.equal(statusAfter.agy, "not_installed");
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

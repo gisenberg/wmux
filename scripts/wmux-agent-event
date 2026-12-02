@@ -172,9 +172,9 @@ def transcript_summary(path):
                 if isinstance(entry.get("payload"), dict):
                     message = entry["payload"]
                 role = message.get("role")
-                if not role and message.get("type") == "user_message":
+                if not role and message.get("type") in ("user_message", "USER_INPUT"):
                     role = "user"
-                if not role and message.get("type") in ("assistant_message", "agent_message"):
+                if not role and message.get("type") in ("assistant_message", "agent_message", "PLANNER_RESPONSE"):
                     role = "assistant"
                 text = text_from_content(message.get("content"))
                 if not text:
@@ -344,8 +344,14 @@ def main():
     parser.add_argument("--codex-reconcile", action="store_true")
     parser.add_argument("--opencode-hook", action="store_true")
     parser.add_argument("--prime-agent-hook", action="store_true")
+    parser.add_argument("--agy-hook", action="store_true")
     parser.add_argument("--force", action="store_true")
     args = parser.parse_args()
+
+    def finish(code=0):
+        if args.agy_hook:
+            print("{}", flush=True)
+        return code
 
     if args.codex_reconcile:
         try:
@@ -355,11 +361,21 @@ def main():
         return reconcile_codex_stop(data if isinstance(data, dict) else {})
 
     if not args.force and not args.pane and not args.workspace:
-        return 0
+        return finish(0)
 
-    hook_input = read_hook_input() if args.claude_hook or args.codex_hook or args.opencode_hook or args.prime_agent_hook else {}
-    hook_event = str(hook_input.get("hook_event_name") or "")
-    transcript = args.transcript or hook_input.get("transcript_path") or hook_input.get("agent_transcript_path") or ""
+    hook_input = (
+        read_hook_input()
+        if args.claude_hook or args.codex_hook or args.opencode_hook or args.prime_agent_hook or args.agy_hook
+        else {}
+    )
+    hook_event = str(hook_input.get("hook_event_name") or hook_input.get("hookEventName") or "")
+    transcript = (
+        args.transcript
+        or hook_input.get("transcript_path")
+        or hook_input.get("agent_transcript_path")
+        or hook_input.get("transcriptPath")
+        or ""
+    )
     turn_id = str(hook_input.get("turn_id") or "")
     defer_codex_stop = args.codex_hook and hook_event == "Stop" and transcript and turn_id
     transcript_title, transcript_summary_text, transcript_message = (
@@ -367,7 +383,7 @@ def main():
     )
 
     hook_title = clean_text(hook_input.get("title") if isinstance(hook_input.get("title"), str) else "", 80)
-    prompt_title = title_from_prompt(hook_input.get("prompt") or "")
+    prompt_title = title_from_prompt(hook_input.get("prompt") or hook_input.get("lastUserInput") or "")
     hook_summary = summary_from_output(hook_input.get("last_assistant_message") or "")
     hook_message = clean_message(hook_input.get("last_assistant_message") or "")
     title = args.title or hook_title or prompt_title or transcript_title
@@ -454,6 +470,30 @@ def main():
         elif hook_event:
             status = "completed"
             summary = summary or "prime-agent completed"
+    agy_coalesce = False
+    if args.agy_hook:
+        if hook_event == "PreInvocation":
+            status = "running"
+            summary = "agy running"
+            message = ""
+            invocation_num = hook_input.get("invocationNum")
+            if isinstance(invocation_num, int) and not isinstance(invocation_num, bool) and invocation_num > 1:
+                agy_coalesce = True
+        elif hook_event == "Stop":
+            termination_reason = str(hook_input.get("terminationReason") or "")
+            stop_error = clean_text(hook_input.get("error") if isinstance(hook_input.get("error"), str) else "", 500)
+            if stop_error or termination_reason == "ERROR":
+                status = "failed"
+                summary = stop_error or "agy failed"
+            elif termination_reason == "USER_CANCELED":
+                status = "interrupted"
+                summary = "agy interrupted"
+            else:
+                status = "completed"
+                summary = summary or "agy completed"
+        elif hook_event:
+            status = "completed"
+            summary = summary or "agy completed"
 
     payload = {
         "agent": clean_text(args.agent, 50),
@@ -472,7 +512,8 @@ def main():
     if message:
         payload["message"] = message
     if (
-        args.codex_hook and hook_event == "PreToolUse"
+        (args.codex_hook and hook_event == "PreToolUse")
+        or agy_coalesce
     ):
         payload["coalesce"] = True
     if args.pane:
@@ -493,16 +534,16 @@ def main():
             args.no_title,
         )
     ):
-        return 0
+        return finish(0)
 
     # Event delivery is telemetry; a down/unauthenticated server must never
-    # fail the agent hook that invoked us (Claude/Codex surface non-zero hook
-    # exits as errors and may block the prompt).
+    # fail the agent hook that invoked us (Claude/Codex/Antigravity surface
+    # non-zero hook exits as errors and may block the prompt).
     try:
         post_json(args.url, payload)
     except Exception as error:  # noqa: BLE001
         print(f"wmux-agent-event: delivery failed: {error}", file=sys.stderr)
-    return 0
+    return finish(0)
 
 
 if __name__ == "__main__":

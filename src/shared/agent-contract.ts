@@ -29,6 +29,7 @@ export const AGENT_RUNTIMES = [
   "codex",
   "claude",
   "prime-agent",
+  "agy",
 ] as const;
 
 export type AgentRuntime = typeof AGENT_RUNTIMES[number];

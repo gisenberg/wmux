@@ -12,6 +12,10 @@ test("mobile agent launchers disable permission prompts on POSIX machines", () =
     "claude --dangerously-skip-permissions",
   );
   assert.equal(mobileAgentLaunchCommand("prime-agent", "local"), "prime-agent");
+  assert.equal(
+    mobileAgentLaunchCommand("agy", "local"),
+    "agy --dangerously-skip-permissions",
+  );
 });
 
 test("mobile agent launchers avoid PowerShell execution-policy-blocked ps1 shims", () => {
@@ -26,5 +30,9 @@ test("mobile agent launchers avoid PowerShell execution-policy-blocked ps1 shims
   assert.equal(
     mobileAgentLaunchCommand("prime-agent", "powershell-ssh"),
     "if (Get-Command prime-agent.cmd -ErrorAction SilentlyContinue) { prime-agent.cmd } else { prime-agent }",
+  );
+  assert.equal(
+    mobileAgentLaunchCommand("agy", "powershell-ssh"),
+    "if (Get-Command agy.cmd -ErrorAction SilentlyContinue) { agy.cmd --dangerously-skip-permissions } else { agy --dangerously-skip-permissions }",
   );
 });

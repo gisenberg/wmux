@@ -626,7 +626,141 @@ test("agent harness hooks silently return without wmux pane context", async () =
       assert.equal(stdout, "");
       assert.equal(stderr, "");
     }
+    const agyNoContext = await runAgentEvent(
+      ["--agent", "agy", "--agy-hook"],
+      agentEventEnv(dir, {
+        WMUX_TOKEN: "",
+        WMUX_TOKEN_PATH: path.join(dir, "missing-token"),
+        WMUX_PANE_ID: "",
+        WMUX_WORKSPACE_ID: "",
+        HOOK_INPUT: JSON.stringify({ hookEventName: "PreInvocation", lastUserInput: "no context" }),
+      }),
+    );
+    assert.equal(agyNoContext.stdout.trim(), "{}");
+    assert.equal(agyNoContext.stderr, "");
   } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Antigravity (agy) hook emits valid JSON and maps PreInvocation, Stop, and transcript summaries", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wmux-agy-hook-"));
+  const transcriptPath = path.join(dir, "transcript.jsonl");
+  fs.writeFileSync(
+    transcriptPath,
+    [
+      JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "Please add Antigravity hooks" }),
+      JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command" }] }),
+      JSON.stringify({ step_index: 2, type: "PLANNER_RESPONSE", content: "Antigravity hooks are ready.\nAll tests pass." }),
+    ].join("\n") + "\n",
+  );
+  const captured: Array<Record<string, unknown>> = [];
+  const server = http.createServer((request, response) => {
+    const chunks: Buffer[] = [];
+    request.on("data", (chunk) => chunks.push(chunk));
+    request.on("end", () => {
+      captured.push(JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>);
+      response.writeHead(201).end();
+    });
+  });
+  try {
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    assert.ok(address && typeof address === "object");
+    const invoke = async (payload: Record<string, unknown>) => {
+      const result = await runAgentEvent(
+        ["--url", `http://127.0.0.1:${address.port}`, "--agent", "agy", "--agy-hook"],
+        agentEventEnv(dir, {
+          WMUX_PANE_ID: "pane-agy",
+          WMUX_WORKSPACE_ID: "ws-agy",
+          HOOK_INPUT: JSON.stringify(payload),
+        }),
+      );
+      assert.equal(result.stdout.trim(), "{}");
+    };
+
+    await invoke({
+      hookEventName: "PreInvocation",
+      invocationNum: 1,
+      lastUserInput: "Please add Antigravity hooks",
+      transcriptPath,
+    });
+    await invoke({
+      hookEventName: "PreInvocation",
+      invocationNum: 2,
+      lastUserInput: "Please add Antigravity hooks",
+      transcriptPath,
+    });
+    await invoke({
+      hookEventName: "Stop",
+      terminationReason: "NO_TOOL_CALL",
+      lastUserInput: "Please add Antigravity hooks",
+      transcriptPath,
+    });
+    await invoke({
+      hookEventName: "Stop",
+      terminationReason: "ERROR",
+      error: "quota exceeded",
+    });
+    await invoke({
+      hookEventName: "Stop",
+      terminationReason: "USER_CANCELED",
+    });
+
+    assert.deepEqual(
+      captured.map(({ agent, status, title, summary, message, coalesce }) => ({
+        agent,
+        status,
+        title,
+        summary,
+        message,
+        coalesce,
+      })),
+      [
+        {
+          agent: "agy",
+          status: "running",
+          title: "add Antigravity hooks",
+          summary: "agy running",
+          message: undefined,
+          coalesce: undefined,
+        },
+        {
+          agent: "agy",
+          status: "running",
+          title: "add Antigravity hooks",
+          summary: "agy running",
+          message: undefined,
+          coalesce: true,
+        },
+        {
+          agent: "agy",
+          status: "completed",
+          title: "add Antigravity hooks",
+          summary: "Antigravity hooks are ready.",
+          message: "Antigravity hooks are ready.\nAll tests pass.",
+          coalesce: undefined,
+        },
+        {
+          agent: "agy",
+          status: "failed",
+          title: "",
+          summary: "quota exceeded",
+          message: undefined,
+          coalesce: undefined,
+        },
+        {
+          agent: "agy",
+          status: "interrupted",
+          title: "",
+          summary: "agy interrupted",
+          message: undefined,
+          coalesce: undefined,
+        },
+      ],
+    );
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -767,3 +767,53 @@ posixTest("wmux-agent-run tui forwards termination to the complete child process
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+posixTest("wmux-agent-run executes agy headless requests with stdin prompts and stream-json results", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wmux-agent-agy-"));
+  const bin = path.join(dir, "bin");
+  const argsFile = path.join(dir, "args.txt");
+  const promptFile = path.join(dir, "prompt.txt");
+  fs.mkdirSync(bin);
+  fs.writeFileSync(
+    path.join(bin, "agy"),
+    `#!/bin/sh
+printf '%s\\n' "$@" > "$ARGS_FILE"
+cat > "$PROMPT_FILE"
+printf '%s\\n' '{"event":"result","result":{"conversation_id":"conv-1","status":"SUCCESS","response":"Agy finished"}}'
+`,
+  );
+  fs.chmodSync(path.join(bin, "agy"), 0o755);
+  try {
+    const request = {
+      runId: "agy-run-1",
+      runtime: "agy",
+      prompt: "secret agy prompt",
+      directory: dir,
+      writeAccess: false,
+      unattended: true,
+      model: "Gemini 4 Carbon (Low)",
+    };
+    const encoded = Buffer.from(JSON.stringify(request)).toString("base64");
+    const completed = spawnSync(helper, ["request", "agy-run-1"], {
+      input: `${encoded}\n`,
+      encoding: "utf8",
+      env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, ARGS_FILE: argsFile, PROMPT_FILE: promptFile },
+    });
+    assert.equal(completed.status, 0, completed.stderr);
+    const args = fs.readFileSync(argsFile, "utf8").trim().split("\n");
+    assert.deepEqual(args, [
+      "--input-format", "text", "--output-format", "stream-json", "--mode", "plan", "--model", "Gemini 4 Carbon (Low)",
+    ]);
+    assert.equal(fs.readFileSync(promptFile, "utf8"), "secret agy prompt");
+    assert.equal(completed.stdout.includes("secret agy prompt"), false);
+    assert.deepEqual(decodeResult(completed.stdout), {
+      runId: "agy-run-1",
+      runtime: "agy",
+      ok: true,
+      result: "Agy finished",
+      error: "",
+    });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

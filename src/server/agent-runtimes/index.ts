@@ -1,5 +1,9 @@
 import type { AgentRuntime } from "../../shared/agent-contract.js";
 import {
+  agyHeadlessAdapter,
+  agyTuiAdapter,
+} from "./agy.js";
+import {
   claudeHeadlessAdapter,
   claudeTuiAdapter,
 } from "./claude.js";
@@ -36,6 +40,10 @@ const adapters: Record<
   "prime-agent": {
     tui: primeAgentTuiAdapter,
     headless: primeAgentHeadlessAdapter,
+  },
+  agy: {
+    tui: agyTuiAdapter,
+    headless: agyHeadlessAdapter,
   },
 };
 

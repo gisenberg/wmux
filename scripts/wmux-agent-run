@@ -140,7 +140,7 @@ def validate(request, tui=False):
     if not valid_id:
         raise ValueError("invalid runId")
     if runtime not in RUNTIMES:
-        raise ValueError("runtime must be opencode, codex, claude, or prime-agent")
+        raise ValueError("runtime must be opencode, codex, claude, prime-agent, or agy")
     if not tui and (not isinstance(prompt, str) or not prompt or len(prompt.encode()) > MAX_PROMPT):
         raise ValueError("invalid prompt")
     if not isinstance(directory, str) or len(directory) > MAX_DIRECTORY or "\x00" in directory:
@@ -892,6 +892,14 @@ def command_for(request, runtime, directory, env, schema_path=None):
         if model:
             argv.extend(["--model", model])
         return argv, None
+    if runtime == "agy":
+        mode = ("auto" if unattended else "accept-edits") if write_access else "plan"
+        argv = [executable, "--input-format", "text", "--output-format", "stream-json", "--mode", mode]
+        if write_access and unattended:
+            argv.append("--dangerously-skip-permissions")
+        if model:
+            argv.extend(["--model", model])
+        return argv, directory
     argv = [executable, "-p", "--verbose", "--input-format", "text", "--output-format", "stream-json"]
     argv.extend(["--permission-mode", "acceptEdits" if write_access else "plan"])
     if unattended:
@@ -961,6 +969,18 @@ def parse_event(runtime, parsed):
             return text, ""
         if kind == "error":
             return "", nested_text(parsed)
+    elif runtime == "agy":
+        event = parsed.get("event")
+        result = parsed.get("result")
+        if event == "result" and isinstance(result, dict):
+            status = str(result.get("status") or "")
+            error = nested_text(result.get("error"))
+            text = nested_text(result.get("response"))
+            if error or (status and status != "SUCCESS"):
+                return "", error or text or "Antigravity failed"
+            return text, ""
+        if event == "error":
+            return "", nested_text(parsed) or "Antigravity failed"
     elif kind == "result":
         text = nested_text(parsed.get("result"))
         if parsed.get("is_error") is True or parsed.get("subtype") not in {None, "success"}:
