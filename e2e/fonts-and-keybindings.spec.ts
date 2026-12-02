@@ -280,6 +280,98 @@ test("delivers wmux-copy clipboard pushes immediately and falls back to clickabl
   await expect(topbarCopyButton).toBeHidden();
 });
 
+test("tapping a terminal link on mobile opens synchronously and shows a native anchor fallback", async ({
+  page,
+  request,
+}, testInfo) => {
+  test.skip(
+    testInfo.project.name !== "mobile-webkit" && testInfo.project.name !== "mobile-chromium",
+    "mobile touch terminal link coverage",
+  );
+
+  let bootstrapResponse = await request.get("/api/bootstrap");
+  let bootstrap = await bootstrapResponse.json() as {
+    activeWorkspaceId?: string;
+    workspaces: Array<{
+      id: string;
+      activeTabId: string;
+      tabs: Array<{ id: string; panes: Array<{ id: string }> }>;
+    }>;
+  };
+  if (bootstrap.workspaces.length === 0) {
+    const created = await request.post("/api/workspaces", { data: { machineId: "local" } });
+    expect(created.ok()).toBeTruthy();
+    await page.reload();
+    await awaitAppShell(page);
+    bootstrapResponse = await request.get("/api/bootstrap");
+    bootstrap = await bootstrapResponse.json();
+  }
+
+  const terminalModeButton = page.getByRole("tab", { name: "Terminal" });
+  if (await terminalModeButton.isVisible()) {
+    await terminalModeButton.click();
+  }
+
+  const activePane = page.locator(".terminal-pane.active");
+  await expect(activePane).toHaveClass(/terminal-ready/, { timeout: 10_000 });
+
+  const targetUrl = "https://example.com/ios-firefox-link-test";
+  await page.evaluate(() => {
+    (window as unknown as { __wmuxOpenedLinks?: Array<{ url: string; target?: string; features?: string }> }).__wmuxOpenedLinks = [];
+    window.open = ((url?: string | URL, target?: string, features?: string) => {
+      (window as unknown as { __wmuxOpenedLinks: Array<{ url: string; target?: string; features?: string }> }).__wmuxOpenedLinks.push({
+        url: String(url ?? ""),
+        target,
+        features,
+      });
+      return null;
+    }) as typeof window.open;
+  });
+
+  // Print the URL cleanly at the top of the screen so its canvas coordinates are deterministic.
+  const workspace = bootstrap.workspaces.find(({ id }) => id === bootstrap.activeWorkspaceId)
+    ?? bootstrap.workspaces[0];
+  const tab = workspace.tabs.find(({ id }) => id === workspace.activeTabId) ?? workspace.tabs[0];
+  const pane = tab.panes[0];
+  expect(pane).toBeTruthy();
+
+  const inputResponse = await request.post(`/api/panes/${encodeURIComponent(pane.id)}/input`, {
+    data: { data: `printf '\\033[2J\\033[H${targetUrl}\\n\\n'\r` },
+  });
+  expect(inputResponse.ok()).toBeTruthy();
+
+  // Wait briefly for the cleared screen + URL to render on canvas.
+  await page.waitForTimeout(600);
+
+  const canvas = activePane.locator(".terminal-host canvas").first();
+  const box = await canvas.boundingBox();
+  expect(box).toBeTruthy();
+
+  // Tap row 0, around character column 10 where the URL sits.
+  await page.touchscreen.tap(box!.x + 60, box!.y + 10);
+
+  // 1. Native anchor fallback banner appears with exact href and target="_blank".
+  const linkBanner = activePane.getByRole("region", { name: "Detected terminal link" });
+  await expect(linkBanner).toBeVisible();
+  const anchor = linkBanner.getByRole("link", { name: "Open link" });
+  await expect(anchor).toHaveAttribute("href", targetUrl);
+  await expect(anchor).toHaveAttribute("target", "_blank");
+  await expect(anchor).toHaveAttribute("rel", /noopener/);
+
+  // 2. Synchronous window.open was also triggered during the tap click.
+  await expect.poll(() =>
+    page.evaluate(() => (window as unknown as { __wmuxOpenedLinks?: Array<{ url: string }> }).__wmuxOpenedLinks ?? []),
+  ).toContainEqual({
+    url: targetUrl,
+    target: "_blank",
+    features: "noopener,noreferrer",
+  });
+
+  // 3. Dismissing closes the banner cleanly.
+  await linkBanner.getByRole("button", { name: "Dismiss terminal link" }).click();
+  await expect(linkBanner).toBeHidden();
+});
+
 test("predicts bounded shell and alternate-screen input locally", async ({
   page,
   request,

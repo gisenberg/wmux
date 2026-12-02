@@ -2,6 +2,7 @@ import type { ILink, ILinkProvider, Terminal } from "ghostty-web";
 
 export interface TerminalLinkCell {
   getCodepoint(): number;
+  getHyperlinkId?: () => number;
   isUnderline?: () => number;
   getFgColor?: () => number;
 }
@@ -52,10 +53,38 @@ interface LinkDetectorInternals {
   invalidateCache?: () => void;
 }
 
-interface TerminalWithLinkDetector {
+interface TerminalLinkWasmInternals {
+  getScrollbackLength?: () => number;
+  getHyperlinkUri?: (row: number, col: number) => string | undefined;
+  getScrollbackHyperlinkUri?: (row: number, col: number) => string | undefined;
+}
+
+interface TerminalLinkRendererInternals {
+  charWidth?: number;
+  charHeight?: number;
+  getMetrics?: () => { width: number; height: number } | undefined;
+}
+
+export interface TerminalWithLinkSurface {
   buffer?: { active?: TerminalLinkBuffer };
+  canvas?: Pick<HTMLCanvasElement, "getBoundingClientRect">;
+  renderer?: TerminalLinkRendererInternals;
+  wasmTerm?: TerminalLinkWasmInternals;
+  getViewportY?: () => number;
+  viewportY?: number;
+  cols?: number;
+  rows?: number;
   linkDetector?: LinkDetectorInternals;
   registerLinkProvider?: (provider: ILinkProvider) => void;
+}
+
+interface TerminalWithLinkDetector extends TerminalWithLinkSurface {}
+
+export interface PendingTouchLinkTap {
+  url: string;
+  x: number;
+  y: number;
+  at: number;
 }
 
 const URL_SCHEME_PREFIX =
@@ -428,10 +457,101 @@ export const findTerminalUrlLinks = (
   );
 };
 
+export const isSafeTerminalLinkUrl = (url: string): boolean =>
+  URL_SCHEME_PREFIX.test(url.trim());
+
+export const openTerminalLinkUrl = (
+  url: string,
+  openWindow?: (url?: string | URL, target?: string, features?: string) => Window | null,
+): boolean => {
+  const trimmed = url.trim();
+  if (!isSafeTerminalLinkUrl(trimmed)) return false;
+  const opener = openWindow ?? (typeof window !== "undefined" ? window.open.bind(window) : undefined);
+  if (!opener) return false;
+  opener(trimmed, "_blank", "noopener,noreferrer");
+  return true;
+};
+
+export const findTerminalLinkAtCell = (
+  term: TerminalWithLinkSurface,
+  col: number,
+  bufferRow: number,
+): string | null => {
+  const buffer = term.buffer?.active;
+  if (!buffer || col < 0 || bufferRow < 0 || bufferRow >= buffer.length) return null;
+  const line = buffer.getLine(bufferRow);
+  if (!line || col >= line.length) return null;
+
+  // Check OSC 8 hyperlinks first to match ghostty-web provider priority.
+  const cell = line.getCell(col);
+  if (cell && (cell.getHyperlinkId?.() ?? 0) > 0 && term.wasmTerm) {
+    const scrollbackLen = term.wasmTerm.getScrollbackLength?.() ?? 0;
+    const screenRow = bufferRow - scrollbackLen;
+    const uri =
+      screenRow < 0
+        ? term.wasmTerm.getScrollbackHyperlinkUri?.(bufferRow, col)
+        : term.wasmTerm.getHyperlinkUri?.(screenRow, col);
+    if (uri && isSafeTerminalLinkUrl(uri)) return uri.trim();
+  }
+
+  const matches = findTerminalUrlLinks(buffer, bufferRow);
+  const hit = matches.find((match) => isPositionInsideRange(col, bufferRow, match.range));
+  return hit && isSafeTerminalLinkUrl(hit.text) ? hit.text : null;
+};
+
+export const findTerminalLinkAtClientPoint = (
+  term: TerminalWithLinkSurface,
+  clientX: number,
+  clientY: number,
+): string | null => {
+  const canvas = term.canvas;
+  const renderer = term.renderer;
+  if (!canvas || !renderer) return null;
+  const rect = canvas.getBoundingClientRect();
+  if (
+    rect.width <= 0
+    || rect.height <= 0
+    || clientX < rect.left
+    || clientX >= rect.right
+    || clientY < rect.top
+    || clientY >= rect.bottom
+  ) {
+    return null;
+  }
+  const metrics = renderer.getMetrics?.();
+  const charWidth = renderer.charWidth ?? metrics?.width ?? 0;
+  const charHeight = renderer.charHeight ?? metrics?.height ?? 0;
+  if (charWidth <= 0 || charHeight <= 0) return null;
+
+  const col = Math.floor((clientX - rect.left) / charWidth);
+  const viewportRow = Math.floor((clientY - rect.top) / charHeight);
+  if (col < 0 || viewportRow < 0) return null;
+  if (typeof term.cols === "number" && col >= term.cols) return null;
+  if (typeof term.rows === "number" && viewportRow >= term.rows) return null;
+
+  const scrollbackLen = term.wasmTerm?.getScrollbackLength?.() ?? 0;
+  const rawViewportY = typeof term.getViewportY === "function" ? term.getViewportY() : (term.viewportY ?? 0);
+  const viewportY = Math.max(0, Math.floor(rawViewportY));
+  const bufferRow = scrollbackLen + viewportRow - viewportY;
+  return findTerminalLinkAtCell(term, col, bufferRow);
+};
+
+export const isTouchLinkTapMatch = (
+  pending: PendingTouchLinkTap | null,
+  clientX: number,
+  clientY: number,
+  now = Date.now(),
+  maxAgeMs = 750,
+  maxDistancePx = 24,
+): boolean =>
+  pending !== null
+  && now - pending.at <= maxAgeMs
+  && Math.hypot(clientX - pending.x, clientY - pending.y) <= maxDistancePx;
+
 export const createWrappedUrlLinkProvider = (
   term: TerminalWithLinkDetector,
   openUrl: (url: string) => void = (url) => {
-    window.open(url, "_blank", "noopener,noreferrer");
+    openTerminalLinkUrl(url);
   },
 ): ILinkProvider => ({
   provideLinks(y: number, callback: (links: ILink[] | undefined) => void) {
