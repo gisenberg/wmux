@@ -1157,3 +1157,193 @@ test("Antigravity (agy) hook reports waiting on ask_question PreToolUse and rest
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("Antigravity (agy) hook filters subagents via conversation_summaries.db and transcript, and suppresses non-idle Stop", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wmux-agy-subagent-filter-"));
+  const appDataDir = path.join(dir, "antigravity-cli");
+  const rootId = "conv-parent-root";
+  const dbChildId = "conv-child-db";
+  const txChildId = "conv-child-transcript";
+  const rootTranscript = path.join(appDataDir, "brain", rootId, ".system_generated", "logs", "transcript.jsonl");
+  const dbChildTranscript = path.join(appDataDir, "brain", dbChildId, ".system_generated", "logs", "transcript.jsonl");
+  const txChildTranscript = path.join(appDataDir, "brain", txChildId, ".system_generated", "logs", "transcript.jsonl");
+  fs.mkdirSync(path.dirname(rootTranscript), { recursive: true });
+  fs.mkdirSync(path.dirname(dbChildTranscript), { recursive: true });
+  fs.mkdirSync(path.dirname(txChildTranscript), { recursive: true });
+
+  fs.writeFileSync(
+    rootTranscript,
+    [
+      JSON.stringify({ step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", content: "Generate images" }),
+      JSON.stringify({ step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", content: "Running background image jobs now." }),
+      JSON.stringify({ step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", content: "All images are ready." }),
+    ].join("\n") + "\n",
+  );
+  fs.writeFileSync(
+    dbChildTranscript,
+    [
+      JSON.stringify({ step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", content: "Worker prompt" }),
+      JSON.stringify({ step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", content: "Sent image to parent via send_message." }),
+    ].join("\n") + "\n",
+  );
+  fs.writeFileSync(
+    txChildTranscript,
+    [
+      JSON.stringify({
+        step_index: 0,
+        source: "SYSTEM",
+        type: "SYSTEM_MESSAGE",
+        content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-02T05:19:10Z sender=${rootId} priority=MESSAGE_PRIORITY_HIGH content=Generate image\n</SYSTEM_MESSAGE>`,
+      }),
+      JSON.stringify({ step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", content: "Done — sent image path to parent via send_message." }),
+    ].join("\n") + "\n",
+  );
+
+  // Seed a minimal conversation_summaries.db matching Antigravity CLI's schema.
+  const dbPath = path.join(appDataDir, "conversation_summaries.db");
+  execFileSync("python3", [
+    "-c",
+    [
+      "import sqlite3, sys",
+      "con = sqlite3.connect(sys.argv[1])",
+      "con.execute('CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, parent_conversation_id text NOT NULL DEFAULT \"\", nesting_depth integer NOT NULL DEFAULT 0)')",
+      "con.execute('INSERT INTO conversation_summaries VALUES (?, ?, ?)', (sys.argv[2], '', 0))",
+      "con.execute('INSERT INTO conversation_summaries VALUES (?, ?, ?)', (sys.argv[3], sys.argv[2], 1))",
+      "con.commit()",
+      "con.close()",
+    ].join("\n"),
+    dbPath,
+    rootId,
+    dbChildId,
+  ]);
+
+  const captured: Array<Record<string, unknown>> = [];
+  const server = http.createServer((request, response) => {
+    const chunks: Buffer[] = [];
+    request.on("data", (chunk) => chunks.push(chunk));
+    request.on("end", () => {
+      captured.push(JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>);
+      response.writeHead(201, { "content-type": "application/json" }).end("{}");
+    });
+  });
+
+  try {
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    assert.ok(address && typeof address === "object");
+
+    const baseEnv = agentEventEnv(dir, {
+      WMUX_WORKSPACE_ID: "ws-agy-sub",
+      WMUX_TAB_ID: "tab-agy-sub",
+      WMUX_PANE_ID: "pane-agy-sub",
+      WMUX_AGY_OBSERVER_DISABLE: "1",
+    });
+
+    const invoke = async (payload: Record<string, unknown>) =>
+      runAgentEvent(
+        ["--url", `http://127.0.0.1:${address.port}`, "--agent", "agy", "--agy-hook"],
+        { ...baseEnv, HOOK_INPUT: JSON.stringify(payload) },
+      );
+
+    // 1. Subagent identified via SQLite parent_conversation_id/nesting_depth emits zero events (PreInvocation, PreToolUse, Stop).
+    const dbChildPre = await invoke({
+      hookEventName: "PreInvocation",
+      conversationId: dbChildId,
+      transcriptPath: dbChildTranscript,
+    });
+    assert.equal(dbChildPre.stdout.trim(), "{}");
+    const dbChildTool = await invoke({
+      hookEventName: "PreToolUse",
+      conversationId: dbChildId,
+      transcriptPath: dbChildTranscript,
+      toolCall: { id: "tool_sub", name: "ask_question", args: {} },
+    });
+    assert.deepEqual(JSON.parse(dbChildTool.stdout.trim()), { decision: "allow" });
+    const dbChildStop = await invoke({
+      hookEventName: "Stop",
+      terminationReason: "NO_TOOL_CALL",
+      fullyIdle: true,
+      conversationId: dbChildId,
+      transcriptPath: dbChildTranscript,
+    });
+    assert.equal(dbChildStop.stdout.trim(), "{}");
+
+    // 2. Subagent not yet in SQLite is caught via step-0 SYSTEM_MESSAGE transcript fallback.
+    const txChildStop = await invoke({
+      hookEventName: "Stop",
+      terminationReason: "NO_TOOL_CALL",
+      fullyIdle: true,
+      conversationId: txChildId,
+      transcriptPath: txChildTranscript,
+    });
+    assert.equal(txChildStop.stdout.trim(), "{}");
+    assert.equal(captured.length, 0);
+
+    // 3. Parent Stop with fullyIdle=false stays running (coalesced) with no message/notification.
+    const intermediateStop = await invoke({
+      hookEventName: "Stop",
+      terminationReason: "NO_TOOL_CALL",
+      fullyIdle: false,
+      conversationId: rootId,
+      transcriptPath: rootTranscript,
+    });
+    assert.equal(intermediateStop.stdout.trim(), "{}");
+
+    // 4. Parent Stop with fullyIdle=false and ERROR still reports failed.
+    const errorWhileBusy = await invoke({
+      hookEventName: "Stop",
+      terminationReason: "ERROR",
+      error: "network error",
+      fullyIdle: false,
+      conversationId: rootId,
+      transcriptPath: rootTranscript,
+    });
+    assert.equal(errorWhileBusy.stdout.trim(), "{}");
+
+    // 5. Parent Stop with fullyIdle=true emits final completed status + message.
+    const finalStop = await invoke({
+      hookEventName: "Stop",
+      terminationReason: "NO_TOOL_CALL",
+      fullyIdle: true,
+      conversationId: rootId,
+      transcriptPath: rootTranscript,
+    });
+    assert.equal(finalStop.stdout.trim(), "{}");
+
+    assert.deepEqual(
+      captured.map(({ agent, status, summary, message, coalesce }) => ({
+        agent,
+        status,
+        summary,
+        message,
+        coalesce,
+      })),
+      [
+        {
+          agent: "agy",
+          status: "running",
+          summary: "agy running",
+          message: undefined,
+          coalesce: true,
+        },
+        {
+          agent: "agy",
+          status: "failed",
+          summary: "network error",
+          message: "All images are ready.",
+          coalesce: undefined,
+        },
+        {
+          agent: "agy",
+          status: "completed",
+          summary: "All images are ready.",
+          message: "All images are ready.",
+          coalesce: undefined,
+        },
+      ],
+    );
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
