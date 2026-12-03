@@ -104,5 +104,11 @@ request = urllib.request.Request(
     headers={"content-type": "application/json", **_wmux_auth_headers()},
     method="POST",
 )
-with urllib.request.urlopen(request, timeout=15):
-    pass
+with urllib.request.urlopen(request, timeout=15) as response:
+    raw_body = response.read()
+try:
+    result = json.loads(raw_body.decode("utf-8", errors="replace")) if raw_body else {}
+except ValueError:
+    result = {}
+if isinstance(result, dict) and result.get("deliveredClients") == 0:
+    print(f"{command_name}: warning: no connected wmux browser client to receive clipboard", file=sys.stderr)

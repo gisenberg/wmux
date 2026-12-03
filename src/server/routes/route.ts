@@ -76,6 +76,7 @@ export interface ServerDeps {
   refreshStreamStatuses: (publish?: boolean, force?: boolean) => Promise<void>;
   getMachineStatuses: () => MachineStatus[];
   getStreamStatuses: () => StreamStatus[];
+  connectedEventClients?: () => number;
   markStreamMutation: () => void;
   resolveMachineId: (
     machines: MachineConfig[],

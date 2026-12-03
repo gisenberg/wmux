@@ -187,6 +187,99 @@ test("copies tmux default-selection OSC 52 requests to the browser clipboard", a
   await expect(page.getByRole("button", { name: "Copy terminal request" })).toBeHidden();
 });
 
+test("delivers wmux-copy clipboard pushes immediately and falls back to clickable UI when blocked", async ({
+  page,
+  context,
+  request,
+}, testInfo) => {
+  test.skip(testInfo.project.name !== "chromium", "desktop clipboard coverage");
+
+  await context.grantPermissions(["clipboard-read", "clipboard-write"], {
+    origin: new URL(page.url()).origin,
+  });
+
+  let bootstrapResponse = await request.get("/api/bootstrap");
+  let bootstrap = await bootstrapResponse.json() as {
+    activeWorkspaceId?: string;
+    workspaces: Array<{
+      id: string;
+      activeTabId: string;
+      tabs: Array<{ id: string; panes: Array<{ id: string }> }>;
+    }>;
+  };
+  if (bootstrap.workspaces.length === 0) {
+    const created = await request.post("/api/workspaces", { data: { machineId: "local" } });
+    expect(created.ok()).toBeTruthy();
+    await page.reload();
+    await awaitAppShell(page);
+    bootstrapResponse = await request.get("/api/bootstrap");
+    bootstrap = await bootstrapResponse.json();
+  }
+
+  const workspace = bootstrap.workspaces.find(({ id }) => id === bootstrap.activeWorkspaceId)
+    ?? bootstrap.workspaces[0];
+  const tab = workspace.tabs.find(({ id }) => id === workspace.activeTabId) ?? workspace.tabs[0];
+  const pane = tab.panes[0];
+  expect(pane).toBeTruthy();
+
+  await page.bringToFront();
+  await page.locator(".terminal-pane.active").click();
+
+  // 1. Permitted immediate clipboard handoff via POST /api/clipboard.
+  const directText = "wmux-copy direct delivery ✓";
+  await page.evaluate(() => navigator.clipboard.writeText("wmux-clipboard-sentinel"));
+  const directResponse = await request.post("/api/clipboard", {
+    data: { workspaceId: workspace.id, tabId: tab.id, paneId: pane.id, text: directText },
+  });
+  expect(directResponse.status()).toBe(201);
+  const directPayload = await directResponse.json() as { deliveredClients: number };
+  expect(directPayload.deliveredClients).toBeGreaterThanOrEqual(1);
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(directText);
+
+  // 2. When browser blocks automatic clipboard write (e.g. Safari/Firefox/unfocused tab),
+  //    wmux retains the buffer and surfaces both toast and topbar one-click copy fallbacks.
+  const blockedText = "wmux-copy fallback delivery ✓";
+  await page.evaluate(() => {
+    const originalWrite = navigator.clipboard.writeText.bind(navigator.clipboard);
+    const originalExecCommand = document.execCommand.bind(document);
+    let blockNext = true;
+    Object.defineProperty(navigator.clipboard, "writeText", {
+      configurable: true,
+      value: async (text: string) => {
+        if (blockNext) {
+          blockNext = false;
+          throw new DOMException("Document is not focused.", "NotAllowedError");
+        }
+        return originalWrite(text);
+      },
+    });
+    document.execCommand = (commandId: string, showUI?: boolean, value?: string) => {
+      if (commandId === "copy" && !blockNext) {
+        // Restore after blocking the immediate fallback attempt.
+        document.execCommand = originalExecCommand;
+        return false;
+      }
+      return originalExecCommand(commandId, showUI, value);
+    };
+  });
+
+  const blockedResponse = await request.post("/api/clipboard", {
+    data: { workspaceId: workspace.id, tabId: tab.id, paneId: pane.id, text: blockedText },
+  });
+  expect(blockedResponse.status()).toBe(201);
+
+  const toastCopyButton = page.locator(".wmux-toasts").getByRole("button", { name: "Copy wmux clipboard buffer" });
+  const topbarCopyButton = page.locator(".open-tui-topbar").getByRole("button", { name: /Click to copy wmux clipboard buffer/i });
+  await expect(toastCopyButton).toBeVisible();
+  await expect(topbarCopyButton).toBeVisible();
+  // Clipboard still holds the earlier text until user clicks Copy.
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(directText);
+
+  await toastCopyButton.click();
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(blockedText);
+  await expect(topbarCopyButton).toBeHidden();
+});
+
 test("predicts bounded shell and alternate-screen input locally", async ({
   page,
   request,
