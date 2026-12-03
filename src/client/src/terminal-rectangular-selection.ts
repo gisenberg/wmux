@@ -172,6 +172,10 @@ export class RectangularSelection {
     this.thresholdMet = false;
     this.ownerDocument.addEventListener("mousemove", this.move, true);
     this.ownerDocument.addEventListener("mouseup", this.up, true);
+    this.ownerDocument.addEventListener("dragstart", this.cancelDrag, true);
+    this.ownerDocument.addEventListener("contextmenu", this.cancelDrag, true);
+    this.ownerDocument.addEventListener("visibilitychange", this.handleVisibilityChange);
+    this.ownerDocument.defaultView?.addEventListener("blur", this.cancelDrag);
     event.preventDefault();
     event.stopImmediatePropagation();
     this.changed();
@@ -179,6 +183,10 @@ export class RectangularSelection {
 
   private move = (event: MouseEvent): void => {
     if (!this.dragging || !this.origin) return;
+    if (typeof event.buttons === "number" && (event.buttons & 1) === 0) {
+      this.cancelDrag();
+      return;
+    }
     const point = this.point(event);
     if (!point) return;
 
@@ -188,6 +196,14 @@ export class RectangularSelection {
     event.preventDefault();
     event.stopImmediatePropagation();
     this.changed();
+  };
+
+  private cancelDrag = (): void => {
+    if (this.dragging) this.clear();
+  };
+
+  private handleVisibilityChange = (): void => {
+    if (this.ownerDocument.visibilityState !== "visible") this.cancelDrag();
   };
 
   private up = (event: MouseEvent): void => {
@@ -240,6 +256,10 @@ export class RectangularSelection {
     this.stopScroll();
     this.ownerDocument.removeEventListener("mousemove", this.move, true);
     this.ownerDocument.removeEventListener("mouseup", this.up, true);
+    this.ownerDocument.removeEventListener("dragstart", this.cancelDrag, true);
+    this.ownerDocument.removeEventListener("contextmenu", this.cancelDrag, true);
+    this.ownerDocument.removeEventListener("visibilitychange", this.handleVisibilityChange);
+    this.ownerDocument.defaultView?.removeEventListener("blur", this.cancelDrag);
   }
 
   private stopScroll(): void {

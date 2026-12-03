@@ -10,6 +10,7 @@ import {
 
 interface FakeMouseEvent {
   button: number;
+  buttons?: number;
   altKey: boolean;
   ctrlKey: boolean;
   metaKey: boolean;
@@ -379,4 +380,21 @@ test("copies a wide glyph only when its leading cell is selected", () => {
     extractRectangularText({ start: { col: 1, row: 0 }, end: { col: 2, row: 0 } }, () => wideCells),
     "é",
   );
+});
+
+test("releases capture listeners when mousemove arrives with primary button released", () => {
+  const term = new FakeTerminal();
+  const controller = createController(term);
+  term.element.dispatch("mousedown", mouse(101, 201, { buttons: 1 }));
+  assert.equal(term.document.listenerCount("mousemove"), 1);
+
+  const hoverAfterMissedUp = mouse(121, 221, { altKey: false, buttons: 0 });
+  term.document.dispatch("mousemove", hoverAfterMissedUp);
+
+  assert.equal(hoverAfterMissedUp.defaultPrevented, false);
+  assert.equal(hoverAfterMissedUp.immediatePropagationStopped, false);
+  assert.equal(term.document.listenerCount("mousemove"), 0);
+  assert.equal(term.document.listenerCount("mouseup"), 0);
+  assert.equal(controller.overlay, undefined);
+  controller.dispose();
 });

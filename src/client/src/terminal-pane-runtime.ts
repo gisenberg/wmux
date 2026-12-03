@@ -573,6 +573,7 @@ export interface TerminalSelectionPosition {
 
 export interface TerminalSelectionManagerAccess {
   getSelectionPosition: () => TerminalSelectionPosition | undefined;
+  isSelecting?: () => boolean;
   finishMouseSelection?: (event: MouseEvent) => void;
 }
 
@@ -580,16 +581,32 @@ export const terminalSelectionManager = (term: Terminal): TerminalSelectionManag
   const selectionManager = (term as unknown as {
     selectionManager?: {
       getSelectionPosition: () => TerminalSelectionPosition | undefined;
+      isSelecting?: boolean;
       boundMouseUpHandler?: (event: MouseEvent) => void;
     };
   }).selectionManager;
   if (!selectionManager) return undefined;
   return {
     getSelectionPosition: selectionManager.getSelectionPosition.bind(selectionManager),
+    isSelecting: () => Boolean(selectionManager.isSelecting),
     ...(selectionManager.boundMouseUpHandler
       ? { finishMouseSelection: selectionManager.boundMouseUpHandler.bind(selectionManager) }
       : {}),
   };
+};
+
+export const finishStaleTerminalScrollbarDrag = (term: Terminal): boolean => {
+  const internalTerm = term as unknown as {
+    isDraggingScrollbar?: boolean;
+    handleMouseUp?: () => void;
+  };
+  if (!internalTerm.isDraggingScrollbar) return false;
+  if (typeof internalTerm.handleMouseUp === "function") {
+    internalTerm.handleMouseUp();
+  } else {
+    internalTerm.isDraggingScrollbar = false;
+  }
+  return true;
 };
 
 // Mouse-aware apps clear Ghostty's selection when the release is encoded as

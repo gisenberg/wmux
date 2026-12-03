@@ -581,6 +581,11 @@ export const createWrappedUrlLinkProvider = (
 const isBuiltInUrlRegexProvider = (provider: ILinkProvider): boolean =>
   typeof (provider as { lineToText?: unknown }).lineToText === "function";
 
+export const invalidateTerminalLinkCache = (term: Terminal): void => {
+  const internalTerm = term as unknown as TerminalWithLinkDetector;
+  internalTerm.linkDetector?.invalidateCache?.();
+};
+
 export const installWrappedUrlLinkProvider = (term: Terminal): void => {
   const internalTerm = term as unknown as TerminalWithLinkDetector;
   const provider = createWrappedUrlLinkProvider(internalTerm);
