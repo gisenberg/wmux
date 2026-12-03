@@ -217,6 +217,7 @@ _TITLE_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _MAX_TITLE_UTF16_LENGTH = 4096
 _AGY_OBSERVER_TERMINAL_HTTP = frozenset({400, 401, 403, 404, 409})
 _AGY_OBSERVER_MAX_LIFETIME_MS = 24 * 60 * 60 * 1000
+_AGY_OBSERVER_VERSION = 2
 
 
 def is_valid_exact_title(value):
@@ -441,6 +442,13 @@ def fetch_agy_conversation_via_ls(conversation_id, ls_address, csrf_token):
     return "root", (title if is_valid_exact_title(title) else None)
 
 
+def _default_agy_transcript_path(conversation_id, app_data_dir=""):
+    if not _AGY_CONVERSATION_ID_RE.fullmatch(conversation_id or ""):
+        return ""
+    base_dir = app_data_dir or os.path.expanduser("~/.gemini/antigravity-cli")
+    return os.path.join(base_dir, "brain", conversation_id, ".system_generated", "logs", "transcript.jsonl")
+
+
 def is_agy_subagent_in_db(conversation_id, app_data_dir):
     if not _AGY_CONVERSATION_ID_RE.fullmatch(conversation_id or ""):
         return None
@@ -454,6 +462,7 @@ def is_agy_subagent_in_db(conversation_id, app_data_dir):
         return None
     uri = f"file:{urllib.parse.quote(os.path.abspath(db_path), safe='/')}?mode=ro"
     con = None
+    found_summary = False
     try:
         con = sqlite3.connect(uri, uri=True, timeout=0.2)
         try:
@@ -462,9 +471,11 @@ def is_agy_subagent_in_db(conversation_id, app_data_dir):
                 (conversation_id,),
             ).fetchone()
             if row is not None:
+                found_summary = True
                 parent_id = str(row[0] or "").strip()
                 depth = row[1] if isinstance(row[1], int) else 0
-                return bool(parent_id) or depth > 0
+                if bool(parent_id) or depth > 0:
+                    return True
         except sqlite3.Error:
             pass
         try:
@@ -484,7 +495,47 @@ def is_agy_subagent_in_db(conversation_id, app_data_dir):
                 con.close()
             except sqlite3.Error:
                 pass
-    return None
+    return False if found_summary else None
+
+
+def read_agy_idle_state_in_db(conversation_id, app_data_dir=""):
+    if not _AGY_CONVERSATION_ID_RE.fullmatch(conversation_id or ""):
+        return None
+    base_dir = app_data_dir or os.path.expanduser("~/.gemini/antigravity-cli")
+    db_path = os.path.join(base_dir, "conversation_summaries.db")
+    try:
+        st = os.lstat(db_path)
+        if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+            return None
+    except OSError:
+        return None
+    uri = f"file:{urllib.parse.quote(os.path.abspath(db_path), safe='/')}?mode=ro"
+    con = None
+    try:
+        con = sqlite3.connect(uri, uri=True, timeout=0.2)
+        row = con.execute(
+            "SELECT status, not_fully_idle FROM conversation_summaries WHERE conversation_id = ? LIMIT 1",
+            (conversation_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        status_val = str(row[0] or "").strip()
+        not_fully_idle = bool(row[1])
+        if status_val != "CASCADE_RUN_STATUS_IDLE" or not_fully_idle:
+            return False
+        child_active = con.execute(
+            "SELECT 1 FROM conversation_summaries WHERE parent_conversation_id = ? AND status != 'CASCADE_RUN_STATUS_IDLE' LIMIT 1",
+            (conversation_id,),
+        ).fetchone()
+        return child_active is None
+    except sqlite3.Error:
+        return None
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except sqlite3.Error:
+                pass
 
 
 def is_agy_subagent_in_transcript(transcript_path):
@@ -528,7 +579,8 @@ def read_agy_native_title(conversation_id, app_data_dir="", ls_address="", csrf_
     db_is_child = is_agy_subagent_in_db(conversation_id, base_dir)
     if db_is_child is True:
         return "child", None
-    if db_is_child is None and is_agy_subagent_in_transcript(transcript_path):
+    effective_transcript = transcript_path or _default_agy_transcript_path(conversation_id, base_dir)
+    if is_agy_subagent_in_transcript(effective_transcript):
         return "child", None
     annotations_dir = os.path.join(base_dir, "annotations")
     pbtxt_path = os.path.join(annotations_dir, f"{conversation_id}.pbtxt")
@@ -643,7 +695,41 @@ def _agy_observer_runtime_dir():
 def _agy_observer_paths(pane_id):
     directory = _agy_observer_runtime_dir()
     digest = hashlib.sha256(pane_id.encode("utf-8")).hexdigest()
-    return os.path.join(directory, f"{digest}.json"), os.path.join(directory, f"{digest}.lock")
+    return (
+        os.path.join(directory, f"{digest}.json"),
+        os.path.join(directory, f"{digest}.lock"),
+        os.path.join(directory, f"{digest}.idle.json"),
+    )
+
+
+def _arm_agy_pending_idle(pane_id, conversation_id, transcript_path=""):
+    if not (pane_id and conversation_id and _AGY_CONVERSATION_ID_RE.fullmatch(conversation_id)):
+        return False
+    try:
+        _state_path, _lock_path, idle_path = _agy_observer_paths(pane_id)
+        _write_observer_state(idle_path, {
+            "conversationId": conversation_id,
+            "transcriptPath": transcript_path or "",
+            "token": uuid.uuid4().hex,
+            "armedAt": time.time(),
+        })
+        return True
+    except OSError:
+        return False
+
+
+def _clear_agy_pending_idle(pane_id, expected_token=None):
+    if not pane_id:
+        return
+    try:
+        _state_path, _lock_path, idle_path = _agy_observer_paths(pane_id)
+        if expected_token is not None:
+            current = _read_observer_state(idle_path)
+            if not current or current.get("token") != expected_token:
+                return
+        os.unlink(idle_path)
+    except OSError:
+        pass
 
 
 def _read_observer_state(state_path):
@@ -702,7 +788,7 @@ def run_agy_name_observer(data):
         return 0
 
     try:
-        state_path, lock_path = _agy_observer_paths(pane_id)
+        state_path, lock_path, idle_path = _agy_observer_paths(pane_id)
     except OSError:
         return 0
 
@@ -726,6 +812,7 @@ def run_agy_name_observer(data):
         fast_interval = _observer_duration_ms("WMUX_AGY_OBSERVER_FAST_INTERVAL_MS", 250, 20, 5_000)
         interval = _observer_duration_ms("WMUX_AGY_OBSERVER_INTERVAL_MS", 2000, 50, 60_000)
         fast_window = _observer_duration_ms("WMUX_AGY_OBSERVER_FAST_WINDOW_MS", 5000, 0, 30_000)
+        idle_settle = _observer_duration_ms("WMUX_AGY_IDLE_SETTLE_MS", 1500, 0, 30_000)
         lifetime = _observer_duration_ms(
             "WMUX_AGY_OBSERVER_LIFETIME_MS",
             _AGY_OBSERVER_MAX_LIFETIME_MS,
@@ -735,6 +822,8 @@ def run_agy_name_observer(data):
         started_at = time.monotonic()
         deadline = started_at + lifetime
         seen_title = False
+        idle_since = None
+        idle_token = None
 
         while time.monotonic() < deadline:
             current = _read_observer_state(state_path)
@@ -762,7 +851,69 @@ def run_agy_name_observer(data):
                 except Exception:  # noqa: BLE001
                     pass
 
+            pending_idle = _read_observer_state(idle_path)
+            idle_armed = (
+                pending_idle is not None
+                and pending_idle.get("conversationId") == conversation_id
+                and bool(pending_idle.get("token"))
+            )
+            if idle_armed:
+                token = str(pending_idle.get("token") or "")
+                if token != idle_token:
+                    idle_token = token
+                    idle_since = None
+                db_idle = read_agy_idle_state_in_db(conversation_id, app_data_dir)
+                if db_idle is True:
+                    now_mono = time.monotonic()
+                    if idle_since is None:
+                        idle_since = now_mono
+                    if (now_mono - idle_since) >= idle_settle:
+                        fresh_idle = _read_observer_state(idle_path)
+                        if (
+                            fresh_idle is not None
+                            and fresh_idle.get("conversationId") == conversation_id
+                            and fresh_idle.get("token") == token
+                        ):
+                            transcript_path = (
+                                str(fresh_idle.get("transcriptPath") or "").strip()
+                                or _default_agy_transcript_path(conversation_id, app_data_dir)
+                            )
+                            _t_title, t_summary, t_message = transcript_summary(transcript_path)
+                            completion_payload = {
+                                "agent": "agy",
+                                "title": "",
+                                "summary": clean_text(t_summary or "agy completed", 500),
+                                "body": "",
+                                "status": "completed",
+                                "paneId": pane_id,
+                                "workspaceId": workspace_id,
+                                "tabId": tab_id,
+                            }
+                            if t_message:
+                                completion_payload["message"] = t_message
+                            target_url = explicit_url or _wmux_url()
+                            try:
+                                post_json(target_url, completion_payload)
+                                _clear_agy_pending_idle(pane_id, expected_token=token)
+                                idle_since = None
+                                idle_token = None
+                                idle_armed = False
+                            except urllib.error.HTTPError as error:
+                                if error.code in _AGY_OBSERVER_TERMINAL_HTTP:
+                                    _clear_agy_pending_idle(pane_id, expected_token=token)
+                                    return 0
+                            except Exception:  # noqa: BLE001
+                                pass
+                else:
+                    idle_since = None
+            else:
+                idle_since = None
+                idle_token = None
+
             sleep_for = fast_interval if (not seen_title and (time.monotonic() - started_at) < fast_window) else interval
+            if idle_armed:
+                idle_poll = fast_interval if idle_settle < 0.5 else min(interval, max(fast_interval, 0.5))
+                sleep_for = min(sleep_for, idle_poll)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
@@ -793,7 +944,7 @@ def launch_agy_name_observer(explicit_url, workspace_id, tab_id, pane_id, conver
     if not _AGY_CONVERSATION_ID_RE.fullmatch(conversation_id):
         return False
     try:
-        state_path, lock_path = _agy_observer_paths(pane_id)
+        state_path, lock_path, _idle_path = _agy_observer_paths(pane_id)
     except OSError:
         return False
 
@@ -801,6 +952,7 @@ def launch_agy_name_observer(explicit_url, workspace_id, tab_id, pane_id, conver
     now_s = time.time()
     same_target = (
         existing is not None
+        and existing.get("observerVersion") == _AGY_OBSERVER_VERSION
         and existing.get("paneId") == pane_id
         and existing.get("workspaceId") == workspace_id
         and existing.get("tabId") == tab_id
@@ -832,6 +984,7 @@ def launch_agy_name_observer(explicit_url, workspace_id, tab_id, pane_id, conver
     generation = uuid.uuid4().hex
     parent_pid, parent_starttime = find_agy_parent_process()
     state = {
+        "observerVersion": _AGY_OBSERVER_VERSION,
         "generation": generation,
         "paneId": pane_id,
         "workspaceId": workspace_id,
@@ -1096,8 +1249,8 @@ def main():
                 return finish(0)
         elif is_agy_subagent_in_transcript(agy_transcript_path):
             return finish(0)
-        if not args.no_title and args.workspace and args.tab and args.pane:
-            if agy_native_title is not None:
+        if args.workspace and args.tab and args.pane:
+            if not args.no_title and agy_native_title is not None:
                 try:
                     post_auto_title(target_url, args.workspace, args.tab, args.pane, agy_native_title)
                 except Exception as error:  # noqa: BLE001
@@ -1113,6 +1266,7 @@ def main():
                     ls_address,
                 )
         if hook_event == "SessionStart":
+            _clear_agy_pending_idle(args.pane)
             return finish(0)
     transcript = (
         args.transcript
@@ -1219,6 +1373,7 @@ def main():
     agy_attention_reason = ""
     if args.agy_hook:
         if hook_event == "PreInvocation":
+            _clear_agy_pending_idle(args.pane)
             status = "running"
             summary = "agy running"
             message = ""
@@ -1232,6 +1387,7 @@ def main():
             tool_name = str(tool_call.get("name") or "")
             if tool_name != "ask_question":
                 return finish(0)
+            _clear_agy_pending_idle(args.pane)
             tool_args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
             questions = tool_args.get("questions") if isinstance(tool_args.get("questions"), list) else []
             first_question = (
@@ -1248,6 +1404,7 @@ def main():
             tool_name = str(tool_call.get("name") or "")
             if tool_name != "ask_question":
                 return finish(0)
+            _clear_agy_pending_idle(args.pane)
             status = "running"
             summary = "agy running"
             message = ""
@@ -1255,22 +1412,32 @@ def main():
             termination_reason = str(hook_input.get("terminationReason") or "")
             stop_error = clean_text(hook_input.get("error") if isinstance(hook_input.get("error"), str) else "", 500)
             if stop_error or termination_reason == "ERROR":
+                _clear_agy_pending_idle(args.pane)
                 status = "failed"
                 summary = stop_error or "agy failed"
             elif termination_reason == "USER_CANCELED":
+                _clear_agy_pending_idle(args.pane)
                 status = "interrupted"
                 summary = "agy interrupted"
             elif hook_input.get("fullyIdle") is False:
-                # Parent yielded while background tasks or subagents are still active.
-                # Keep the pane in running state and suppress premature completion notifications.
+                # Parent yielded while background tasks or subagents/swarm workers are still active.
+                # Keep the pane in running state and arm observer idle reconciliation so when workers
+                # park without re-invoking the parent, completion is emitted once fully idle.
+                _arm_agy_pending_idle(
+                    args.pane,
+                    conversation_id,
+                    agy_transcript_path or _default_agy_transcript_path(conversation_id, app_data_dir),
+                )
                 status = "running"
                 summary = "agy running"
                 message = ""
                 agy_coalesce = True
             else:
+                _clear_agy_pending_idle(args.pane)
                 status = "completed"
                 summary = summary or "agy completed"
         elif hook_event:
+            _clear_agy_pending_idle(args.pane)
             status = "completed"
             summary = summary or "agy completed"
 
