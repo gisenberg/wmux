@@ -340,19 +340,17 @@ test("tapping a terminal link on mobile opens synchronously and shows a native a
   });
   expect(inputResponse.ok()).toBeTruthy();
 
-  // Wait briefly for the cleared screen + URL to render on canvas.
-  await page.waitForTimeout(600);
-
   const canvas = activePane.locator(".terminal-host canvas").first();
   const box = await canvas.boundingBox();
   expect(box).toBeTruthy();
 
-  // Tap row 0, around character column 10 where the URL sits.
-  await page.touchscreen.tap(box!.x + 60, box!.y + 10);
-
-  // 1. Native anchor fallback banner appears with exact href and target="_blank".
+  // 1. Tapping row 0 near the URL start shows the native anchor fallback banner.
+  // Retry the tap until the cleared screen and URL have rendered instead of sleeping.
   const linkBanner = activePane.getByRole("region", { name: "Detected terminal link" });
-  await expect(linkBanner).toBeVisible();
+  await expect(async () => {
+    await page.touchscreen.tap(box!.x + 60, box!.y + 10);
+    await expect(linkBanner).toBeVisible({ timeout: 500 });
+  }).toPass({ timeout: 10_000 });
   const anchor = linkBanner.getByRole("link", { name: "Open link" });
   await expect(anchor).toHaveAttribute("href", targetUrl);
   await expect(anchor).toHaveAttribute("target", "_blank");

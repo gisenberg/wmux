@@ -3706,6 +3706,7 @@ button.active-tool {
   min-height: 30px;
   padding: 0 8px;
   border: 1px solid var(--line);
+  border-radius: 0;
   background: transparent;
   color: var(--ivory);
   font: inherit;

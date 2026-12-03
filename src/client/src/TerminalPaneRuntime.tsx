@@ -2042,9 +2042,10 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
               href={tappedTerminalLink}
               target="_blank"
               rel="noopener noreferrer"
+              aria-label="Open link"
               onClick={() => setTappedTerminalLink(null)}
             >
-              Open link
+              [OPEN]
             </a>
             <span className="terminal-link-url" title={tappedTerminalLink}>{tappedTerminalLink}</span>
             <button
@@ -2056,7 +2057,7 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
                 setTappedTerminalLink(null);
               }}
             >
-              Copy
+              [COPY]
             </button>
             <button
               type="button"

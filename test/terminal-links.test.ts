@@ -302,7 +302,6 @@ test("findTerminalLinkAtClientPoint resolves wrapped URLs and OSC 8 links synchr
   );
 
   // Mark cells 6..9 ("here") on row 3 as an OSC 8 hyperlink.
-  const row3Line = baseBuffer.getLine(3)!;
   const patchedBuffer: TerminalLinkBuffer = {
     length: baseBuffer.length,
     getLine: (y: number) => {
@@ -366,7 +365,6 @@ test("findTerminalLinkAtClientPoint resolves wrapped URLs and OSC 8 links synchr
     findTerminalLinkAtClientPoint(term, 100 + 15 * 10 + 2, 50 + 0 * 20 + 5),
     "https://example.com/scrollback-only",
   );
-  void row3Line;
 });
 
 test("findTerminalLinkAtCell and openTerminalLinkUrl reject unsafe schemes", () => {
