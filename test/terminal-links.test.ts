@@ -1,8 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  findTerminalLinkAtCell,
+  findTerminalLinkAtClientPoint,
   findTerminalUrlLinks,
   installWrappedUrlLinkProvider,
+  isSafeTerminalLinkUrl,
+  isTouchLinkTapMatch,
+  openTerminalLinkUrl,
   type TerminalLinkBuffer,
   type TerminalLinkCell,
   type TerminalLinkLine,
@@ -278,4 +283,136 @@ test("installWrappedUrlLinkProvider preserves OSC 8 provider first and replaces 
   assert.equal(fakeTerm.linkDetector.providers[0], osc8Provider);
   assert.notEqual(fakeTerm.linkDetector.providers[1], builtInUrlProvider);
   assert.equal(invalidated, 1);
+});
+
+test("findTerminalLinkAtClientPoint resolves wrapped URLs and OSC 8 links synchronously with scrollback offset", () => {
+  const row0 = "scrollback https://example.com/scrollback-only";
+  const row1 = "  https://example.com/wrapped-path/part-one-that-continues-right-at-the-edge";
+  const row2 = "  /part-two-continuation";
+  const row3 = "click here for osc8 link";
+
+  const baseBuffer = makeBuffer(
+    [
+      { text: row0, cols: 80 },
+      { text: row1, cols: 80, underlineRange: [2, row1.length - 1] },
+      { text: row2, cols: 80, underlineRange: [2, row2.length - 1] },
+      { text: row3, cols: 80 },
+    ],
+    80,
+  );
+
+  // Mark cells 6..9 ("here") on row 3 as an OSC 8 hyperlink.
+  const patchedBuffer: TerminalLinkBuffer = {
+    length: baseBuffer.length,
+    getLine: (y: number) => {
+      const line = baseBuffer.getLine(y);
+      if (!line || y !== 3) return line;
+      return {
+        length: line.length,
+        isWrapped: line.isWrapped,
+        getCell: (x: number) => {
+          const cell = line.getCell(x);
+          if (!cell) return undefined;
+          return {
+            ...cell,
+            getHyperlinkId: () => (x >= 6 && x <= 9 ? 7 : 0),
+          };
+        },
+      };
+    },
+  };
+
+  let viewportY = 0;
+  const term = {
+    buffer: { active: patchedBuffer },
+    canvas: {
+      getBoundingClientRect: () =>
+        ({ left: 100, top: 50, right: 900, bottom: 130, width: 800, height: 80 }) as DOMRect,
+    },
+    renderer: { charWidth: 10, charHeight: 20 },
+    wasmTerm: {
+      getScrollbackLength: () => 1,
+      getHyperlinkUri: (screenRow: number, col: number) =>
+        screenRow === 2 && col >= 6 && col <= 9 ? "https://osc8.example.com/target" : undefined,
+      getScrollbackHyperlinkUri: () => undefined,
+    },
+    getViewportY: () => viewportY,
+    cols: 80,
+    rows: 4,
+  };
+
+  // Screen row 0 (buffer row 1) col 10 -> wrapped URL
+  assert.equal(
+    findTerminalLinkAtClientPoint(term, 100 + 10 * 10 + 2, 50 + 0 * 20 + 5),
+    row1.trim() + row2.trim(),
+  );
+  // Screen row 1 (buffer row 2) col 5 -> same wrapped URL continuation
+  assert.equal(
+    findTerminalLinkAtClientPoint(term, 100 + 5 * 10 + 2, 50 + 1 * 20 + 5),
+    row1.trim() + row2.trim(),
+  );
+  // Screen row 2 (buffer row 3) col 7 -> OSC 8 hyperlink
+  assert.equal(
+    findTerminalLinkAtClientPoint(term, 100 + 7 * 10 + 2, 50 + 2 * 20 + 5),
+    "https://osc8.example.com/target",
+  );
+  // Screen row 2 (buffer row 3) col 0 -> plain text, no link
+  assert.equal(findTerminalLinkAtClientPoint(term, 100 + 2, 50 + 2 * 20 + 5), null);
+
+  // Scrolled up by 1 line (viewportY = 1): screen row 0 is now scrollback buffer row 0.
+  viewportY = 1;
+  assert.equal(
+    findTerminalLinkAtClientPoint(term, 100 + 15 * 10 + 2, 50 + 0 * 20 + 5),
+    "https://example.com/scrollback-only",
+  );
+});
+
+test("findTerminalLinkAtCell and openTerminalLinkUrl reject unsafe schemes", () => {
+  const buffer = makeBuffer([{ text: "evil", cols: 20 }], 20);
+  const unsafeBuffer: TerminalLinkBuffer = {
+    length: 1,
+    getLine: () => ({
+      length: 20,
+      getCell: (x: number) => ({
+        getCodepoint: () => buffer.getLine(0)!.getCell(x)!.getCodepoint(),
+        getHyperlinkId: () => (x < 4 ? 1 : 0),
+      }),
+    }),
+  };
+  const term = {
+    buffer: { active: unsafeBuffer },
+    wasmTerm: {
+      getScrollbackLength: () => 0,
+      getHyperlinkUri: () => "javascript:alert(1)",
+    },
+  };
+
+  assert.equal(isSafeTerminalLinkUrl("https://example.com/ok"), true);
+  assert.equal(isSafeTerminalLinkUrl("javascript:alert(1)"), false);
+  assert.equal(findTerminalLinkAtCell(term, 1, 0), null);
+
+  const opened: Array<[string | URL | undefined, string | undefined, string | undefined]> = [];
+  assert.equal(
+    openTerminalLinkUrl("javascript:alert(1)", (u, t, f) => {
+      opened.push([u, t, f]);
+      return null;
+    }),
+    false,
+  );
+  assert.equal(
+    openTerminalLinkUrl("https://example.com/ok", (u, t, f) => {
+      opened.push([u, t, f]);
+      return null;
+    }),
+    true,
+  );
+  assert.deepEqual(opened, [["https://example.com/ok", "_blank", "noopener,noreferrer"]]);
+});
+
+test("isTouchLinkTapMatch enforces time and proximity bounds", () => {
+  const pending = { url: "https://example.com", x: 100, y: 200, at: 1_000 };
+  assert.equal(isTouchLinkTapMatch(pending, 105, 205, 1_100), true);
+  assert.equal(isTouchLinkTapMatch(pending, 140, 200, 1_100), false);
+  assert.equal(isTouchLinkTapMatch(pending, 105, 205, 2_000), false);
+  assert.equal(isTouchLinkTapMatch(null, 105, 205, 1_100), false);
 });

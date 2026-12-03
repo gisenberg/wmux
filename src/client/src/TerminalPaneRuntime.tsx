@@ -11,7 +11,14 @@ import {
 import { ensureWmuxFonts, terminalFontFamilyStack } from "./fonts";
 import { ensureGhostty } from "./terminal-loader";
 import { configureTerminalInput } from "./terminal-input";
-import { installWrappedUrlLinkProvider } from "./terminal-links";
+import {
+  findTerminalLinkAtClientPoint,
+  installWrappedUrlLinkProvider,
+  isTouchLinkTapMatch,
+  openTerminalLinkUrl,
+  type PendingTouchLinkTap,
+  type TerminalWithLinkSurface,
+} from "./terminal-links";
 import {
   canApplyMobileClipboardRead,
   mobileTerminalArrowSequence,
@@ -210,7 +217,21 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
   const [mobileControlArmed, setMobileControlArmed] = useState(false);
   const [mobilePasteFallback, setMobilePasteFallback] = useState<string | null>(null);
   const [mobilePasteReading, setMobilePasteReading] = useState(false);
+  const [tappedTerminalLink, setTappedTerminalLink] = useState<string | null>(null);
   const visibleMediaItems = mediaItems;
+
+  useEffect(() => {
+    if (!tappedTerminalLink) return;
+    if (!active) {
+      setTappedTerminalLink(null);
+      return;
+    }
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "hidden") setTappedTerminalLink(null);
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", handleVisibilityChange);
+  }, [active, tappedTerminalLink]);
 
   useEffect(() => {
     colorSchemeRef.current = colorScheme;
@@ -353,6 +374,11 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
     let touchPointerUpListener: ((event: PointerEvent) => void) | undefined;
     let touchPointerCancelListener: ((event: PointerEvent) => void) | undefined;
     let touchPointerDownListener: ((event: PointerEvent) => void) | undefined;
+    let touchEndLinkShieldListener: ((event: TouchEvent) => void) | undefined;
+    let terminalLinkClickListener: ((event: MouseEvent) => void) | undefined;
+    let capturedTouchPointerId: number | null = null;
+    let touchDragged = false;
+    let pendingTouchLinkTap: PendingTouchLinkTap | null = null;
     let terminalHostShell: HTMLDivElement | null = null;
     let terminalCanvas: HTMLCanvasElement | undefined;
     // The server preserves a pane whose process died abnormally instead of
@@ -1162,20 +1188,37 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
       const touchHostShell = terminalHostShellRef.current;
       terminalHostShell = touchHostShell;
       if (touchHostShell) {
-        touchPointerDownListener = (event) => {
-          if (event.pointerType !== "touch" || !event.isPrimary) return;
-          touchScroll.start(event.pointerId, event.clientX, event.clientY);
+        const isInsideLinkBanner = (target: EventTarget | null): boolean =>
+          target instanceof Element && Boolean(target.closest(".terminal-link-banner"));
+        const releaseTouchCapture = (pointerId: number) => {
+          if (capturedTouchPointerId !== pointerId) return;
+          capturedTouchPointerId = null;
           try {
-            touchHostShell.setPointerCapture(event.pointerId);
+            touchHostShell.releasePointerCapture(pointerId);
           } catch {
-            // Some WebKit versions reject capture during synthesized pointer events.
+            // Capture may already have been released by the browser.
           }
+        };
+        touchPointerDownListener = (event) => {
+          if (event.pointerType !== "touch" || !event.isPrimary || isInsideLinkBanner(event.target)) return;
+          touchDragged = false;
+          touchScroll.start(event.pointerId, event.clientX, event.clientY);
         };
         touchPointerMoveListener = (event) => {
           if (event.pointerType !== "touch" || !event.isPrimary) return;
           const lineHeight = term.renderer?.getMetrics?.().height ?? 20;
           const gesture = touchScroll.move(event.pointerId, event.clientX, event.clientY, lineHeight);
           if (!gesture.handled) return;
+          touchDragged = true;
+          pendingTouchLinkTap = null;
+          if (capturedTouchPointerId !== event.pointerId) {
+            try {
+              touchHostShell.setPointerCapture(event.pointerId);
+              capturedTouchPointerId = event.pointerId;
+            } catch {
+              // Some WebKit versions reject capture during synthesized pointer events.
+            }
+          }
           event.preventDefault();
           if (gesture.lines === 0) return;
           if (hasMouseTracking(term)) {
@@ -1200,23 +1243,92 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
           }
         };
         touchPointerUpListener = (event) => {
-          if (event.pointerType !== "touch" || !event.isPrimary) return;
+          if (event.pointerType !== "touch" || !event.isPrimary || isInsideLinkBanner(event.target)) return;
           const gesture = touchScroll.end(event.pointerId);
+          releaseTouchCapture(event.pointerId);
           if (!gesture.handled) return;
-          if (gesture.tap) term.focus();
-          try {
-            touchHostShell.releasePointerCapture(event.pointerId);
-          } catch {
-            // Capture may already have been released by the browser.
+          if (gesture.tap) {
+            const url = findTerminalLinkAtClientPoint(
+              term as unknown as TerminalWithLinkSurface,
+              event.clientX,
+              event.clientY,
+            );
+            if (url) {
+              pendingTouchLinkTap = { url, x: event.clientX, y: event.clientY, at: Date.now() };
+              setTappedTerminalLink(url);
+            } else {
+              pendingTouchLinkTap = null;
+              setTappedTerminalLink(null);
+              term.focus();
+            }
           }
         };
         touchPointerCancelListener = (event) => {
-          if (event.pointerType === "touch" && event.isPrimary) touchScroll.cancel();
+          if (event.pointerType === "touch" && event.isPrimary) {
+            touchDragged = false;
+            pendingTouchLinkTap = null;
+            releaseTouchCapture(event.pointerId);
+            touchScroll.cancel();
+          }
+        };
+        touchEndLinkShieldListener = (event) => {
+          if (isInsideLinkBanner(event.target) || touchDragged) return;
+          const touch = event.changedTouches[0];
+          if (!touch) return;
+          // ghostty-web registers a canvas touchend listener that unconditionally
+          // calls preventDefault() (canceling click synthesis on iOS/Android) and
+          // textarea.focus() (opening the virtual keyboard). Stop propagation on
+          // link taps regardless of pointerup/touchend order so the browser
+          // synthesizes a trusted click event instead.
+          if (isTouchLinkTapMatch(pendingTouchLinkTap, touch.clientX, touch.clientY)) {
+            event.stopPropagation();
+            return;
+          }
+          const url = findTerminalLinkAtClientPoint(
+            term as unknown as TerminalWithLinkSurface,
+            touch.clientX,
+            touch.clientY,
+          );
+          if (url) {
+            pendingTouchLinkTap = { url, x: touch.clientX, y: touch.clientY, at: Date.now() };
+            setTappedTerminalLink(url);
+            event.stopPropagation();
+          }
+        };
+        terminalLinkClickListener = (event) => {
+          if (isInsideLinkBanner(event.target)) return;
+          if (isTouchLinkTapMatch(pendingTouchLinkTap, event.clientX, event.clientY)) {
+            const url = pendingTouchLinkTap!.url;
+            pendingTouchLinkTap = null;
+            event.preventDefault();
+            event.stopPropagation();
+            openTerminalLinkUrl(url);
+            return;
+          }
+          const hasModifier = event.ctrlKey || event.metaKey;
+          const isCoarsePlainTap =
+            !hasModifier
+            && !event.shiftKey
+            && !event.altKey
+            && Boolean(window.matchMedia?.("(pointer: coarse)")?.matches);
+          if (!hasModifier && !isCoarsePlainTap) return;
+          const url = findTerminalLinkAtClientPoint(
+            term as unknown as TerminalWithLinkSurface,
+            event.clientX,
+            event.clientY,
+          );
+          if (!url) return;
+          event.preventDefault();
+          event.stopPropagation();
+          if (isCoarsePlainTap) setTappedTerminalLink(url);
+          openTerminalLinkUrl(url);
         };
         touchHostShell.addEventListener("pointerdown", touchPointerDownListener);
         touchHostShell.addEventListener("pointermove", touchPointerMoveListener, { passive: false });
         touchHostShell.addEventListener("pointerup", touchPointerUpListener);
         touchHostShell.addEventListener("pointercancel", touchPointerCancelListener);
+        touchHostShell.addEventListener("touchend", touchEndLinkShieldListener, { capture: true });
+        touchHostShell.addEventListener("click", terminalLinkClickListener, { capture: true });
       }
       term.open(containerRef.current);
       installWrappedUrlLinkProvider(term);
@@ -1291,6 +1403,7 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
       bufferDisposable = term.buffer.onBufferChange(() => rectangularSelection?.clear());
 
       mouseDownListener = (event) => {
+        if (isTouchLinkTapMatch(pendingTouchLinkTap, event.clientX, event.clientY)) return;
         if (event.button === 0 && !event.altKey && !event.ctrlKey) rectangularSelection?.clear();
         if (event.button === 2 || (event.button === 0 && event.ctrlKey)) {
           contextMenuSelection = term.getSelection();
@@ -1319,6 +1432,7 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
       terminalCanvas?.addEventListener("mousedown", mouseShieldDownListener);
       terminalCanvas?.addEventListener("mousemove", mouseShieldMoveListener);
       mouseHostShieldDownListener = (event) => {
+        if (isTouchLinkTapMatch(pendingTouchLinkTap, event.clientX, event.clientY)) return;
         if (event.target === terminalCanvas) return;
         if (event.button !== 0 || event.ctrlKey || event.metaKey || event.altKey) return;
         browserPrimaryMouseGesture = true;
@@ -1337,6 +1451,11 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
       term.element?.addEventListener("mousedown", mouseHostShieldDownListener, { capture: true });
       term.element?.addEventListener("mousemove", mouseHostShieldMoveListener, { capture: true });
       mouseUpListener = (event) => {
+        if (isTouchLinkTapMatch(pendingTouchLinkTap, event.clientX, event.clientY)) {
+          browserPrimaryMouseGesture = false;
+          pendingCursorPlacement = null;
+          return;
+        }
         const browserGesture = browserPrimaryMouseGesture;
         browserPrimaryMouseGesture = false;
         const selectionPosition = readTerminalSelectionPosition(term);
@@ -1731,6 +1850,8 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
       if (terminalHostShell && touchPointerMoveListener) terminalHostShell.removeEventListener("pointermove", touchPointerMoveListener);
       if (terminalHostShell && touchPointerUpListener) terminalHostShell.removeEventListener("pointerup", touchPointerUpListener);
       if (terminalHostShell && touchPointerCancelListener) terminalHostShell.removeEventListener("pointercancel", touchPointerCancelListener);
+      if (terminalHostShell && touchEndLinkShieldListener) terminalHostShell.removeEventListener("touchend", touchEndLinkShieldListener, { capture: true });
+      if (terminalHostShell && terminalLinkClickListener) terminalHostShell.removeEventListener("click", terminalLinkClickListener, { capture: true });
       resetSynchronizedOutput(synchronizedOutputRef.current);
       terminalLatency.abandonPane(pane.id, performance.now());
       fitAddon?.dispose();
@@ -1893,6 +2014,7 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
         ref={terminalHostShellRef}
         className="terminal-host-shell"
         onPointerDown={(event) => {
+          if (event.target instanceof Element && event.target.closest(".terminal-link-banner")) return;
           onActivate();
           if (event.pointerType !== "touch") terminalRef.current?.focus();
         }}
@@ -1911,6 +2033,40 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
           <div className="terminal-startup-status" role="status" aria-live="polite">
             <span className="terminal-startup-spinner" aria-hidden="true" />
             <span>{pendingLabel ?? startupLabel}</span>
+          </div>
+        ) : null}
+        {tappedTerminalLink ? (
+          <div className="terminal-link-banner" role="region" aria-label="Detected terminal link">
+            <a
+              className="terminal-link-open"
+              href={tappedTerminalLink}
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-label="Open link"
+              onClick={() => setTappedTerminalLink(null)}
+            >
+              [OPEN]
+            </a>
+            <span className="terminal-link-url" title={tappedTerminalLink}>{tappedTerminalLink}</span>
+            <button
+              type="button"
+              className="terminal-link-copy"
+              aria-label="Copy terminal link"
+              onClick={() => {
+                void writeBrowserClipboard(tappedTerminalLink).catch(() => undefined);
+                setTappedTerminalLink(null);
+              }}
+            >
+              [COPY]
+            </button>
+            <button
+              type="button"
+              className="terminal-link-dismiss"
+              aria-label="Dismiss terminal link"
+              onClick={() => setTappedTerminalLink(null)}
+            >
+              [X]
+            </button>
           </div>
         ) : null}
         {graphicsDiagnostic ? (
