@@ -1355,6 +1355,7 @@ test("Antigravity (agy) observer reconciles Stop(fullyIdle=false) once swarm wor
   fs.mkdirSync(observerDir, { recursive: true, mode: 0o700 });
   const rootId = "conv-swarm-coordinator";
   const workerId = "conv-swarm-monitor";
+  const killedWorkerId = "conv-swarm-killed-worker";
   const staleDbWorkerId = "conv-swarm-worker-stale";
   const rootTranscript = path.join(appDataDir, "brain", rootId, ".system_generated", "logs", "transcript.jsonl");
   const staleWorkerTranscript = path.join(
@@ -1398,12 +1399,14 @@ test("Antigravity (agy) observer reconciles Stop(fullyIdle=false) once swarm wor
     ]);
   };
   runSql(
-    "CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, parent_conversation_id text NOT NULL DEFAULT '', nesting_depth integer NOT NULL DEFAULT 0, status text NOT NULL DEFAULT '', not_fully_idle numeric NOT NULL DEFAULT 0)",
+    "CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, parent_conversation_id text NOT NULL DEFAULT '', nesting_depth integer NOT NULL DEFAULT 0, status text NOT NULL DEFAULT '', not_fully_idle numeric NOT NULL DEFAULT 0, killed numeric NOT NULL DEFAULT 0)",
   );
-  runSql("INSERT INTO conversation_summaries VALUES (?, '', 0, 'CASCADE_RUN_STATUS_IDLE', 1)", [rootId]);
-  runSql("INSERT INTO conversation_summaries VALUES (?, ?, 1, 'CASCADE_RUN_STATUS_RUNNING', 1)", [workerId, rootId]);
+  runSql("INSERT INTO conversation_summaries VALUES (?, '', 0, 'CASCADE_RUN_STATUS_IDLE', 1, 0)", [rootId]);
+  runSql("INSERT INTO conversation_summaries VALUES (?, ?, 1, 'CASCADE_RUN_STATUS_RUNNING', 1, 0)", [workerId, rootId]);
+  // A killed worker with stale not_fully_idle=1 must not keep the swarm running forever.
+  runSql("INSERT INTO conversation_summaries VALUES (?, ?, 1, 'CASCADE_RUN_STATUS_IDLE', 1, 1)", [killedWorkerId, rootId]);
   // Simulate a brand-new swarm worker whose initial DB row does not yet have parent_conversation_id populated.
-  runSql("INSERT INTO conversation_summaries VALUES (?, '', 0, 'CASCADE_RUN_STATUS_RUNNING', 1)", [staleDbWorkerId]);
+  runSql("INSERT INTO conversation_summaries VALUES (?, '', 0, 'CASCADE_RUN_STATUS_RUNNING', 1, 0)", [staleDbWorkerId]);
 
   const captured: Array<Record<string, unknown>> = [];
   const server = http.createServer((request, response) => {
@@ -1465,15 +1468,26 @@ test("Antigravity (agy) observer reconciles Stop(fullyIdle=false) once swarm wor
     await new Promise((resolve) => setTimeout(resolve, 250));
     assert.equal(captured.length, 1);
 
+    // 2b. Even if parent transiently shows not_fully_idle=0 and worker status is IDLE,
+    // an alive worker with not_fully_idle=1 (e.g. running a background command) must keep the pane running.
+    runSql("UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0 WHERE conversation_id = ?", [rootId]);
+    runSql("UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 1 WHERE conversation_id = ?", [workerId]);
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    assert.equal(captured.length, 1);
+
     // 3. Swarm monitor parks on swarm_wait -> DB transitions to fully idle without firing another parent Stop hook.
     runSql("UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0 WHERE conversation_id = ?", [workerId]);
     runSql("UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0 WHERE conversation_id = ?", [rootId]);
 
-    const waitDeadline = Date.now() + 3_000;
-    while (captured.length < 2 && Date.now() < waitDeadline) {
-      await new Promise((resolve) => setTimeout(resolve, 40));
-    }
-    assert.equal(captured.length, 2, "observer should emit completed once coordinator + workers become fully idle");
+    const waitForCount = async (expected: number, message: string) => {
+      const waitDeadline = Date.now() + 3_000;
+      while (captured.length < expected && Date.now() < waitDeadline) {
+        await new Promise((resolve) => setTimeout(resolve, 40));
+      }
+      assert.equal(captured.length, expected, message);
+    };
+
+    await waitForCount(2, "observer should emit completed once coordinator + alive workers become fully idle");
     assert.equal(captured[1]!.status, "completed");
     assert.equal(captured[1]!.summary, "Holes 1-6 have been updated.");
     assert.equal(captured[1]!.message, "Holes 1-6 have been updated.");
@@ -1482,30 +1496,32 @@ test("Antigravity (agy) observer reconciles Stop(fullyIdle=false) once swarm wor
     await new Promise((resolve) => setTimeout(resolve, 250));
     assert.equal(captured.length, 2);
 
-    // 4. If coordinator resumes (PreInvocation) after Stop(fullyIdle=false), pending idle completion is cancelled.
-    runSql("UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 1 WHERE conversation_id = ?", [rootId]);
-    await invoke({
-      hookEventName: "Stop",
-      terminationReason: "NO_TOOL_CALL",
-      fullyIdle: false,
-      conversationId: rootId,
-      transcriptPath: rootTranscript,
-    });
-    assert.equal(captured.length, 3);
+    // 3b. If a swarm worker wakes up later without re-invoking the coordinator, observer restores running,
+    // and reconciles back to completed once the worker finishes and goes idle again.
+    runSql("UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_RUNNING', not_fully_idle = 1 WHERE conversation_id = ?", [workerId]);
+    await waitForCount(3, "observer should re-emit running when a swarm worker resumes");
     assert.equal(captured[2]!.status, "running");
+    assert.equal(captured[2]!.coalesce, true);
 
+    runSql("UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0 WHERE conversation_id = ?", [workerId]);
+    await waitForCount(4, "observer should emit completed again after resumed worker goes idle");
+    assert.equal(captured[3]!.status, "completed");
+
+    // 4. Coordinator PreInvocation clears pending idle watching; subsequent DB transitions emit no observer events.
     await invoke({
       hookEventName: "PreInvocation",
       conversationId: rootId,
       transcriptPath: rootTranscript,
     });
-    assert.equal(captured.length, 4);
-    assert.equal(captured[3]!.status, "running");
+    const afterPreInvocation = captured.length;
+    assert.equal(captured[afterPreInvocation - 1]!.status, "running");
 
-    // Flip DB idle after PreInvocation cleared pending idle; observer must NOT falsely complete.
+    // Flip DB busy then idle after PreInvocation cleared pending idle; observer must NOT emit extra events.
+    runSql("UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 1 WHERE conversation_id = ?", [rootId]);
+    await new Promise((resolve) => setTimeout(resolve, 150));
     runSql("UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0 WHERE conversation_id = ?", [rootId]);
     await new Promise((resolve) => setTimeout(resolve, 300));
-    assert.equal(captured.length, 4);
+    assert.equal(captured.length, afterPreInvocation);
   } finally {
     // Clean observer state so background observer exits promptly.
     for (const file of fs.readdirSync(observerDir)) {
