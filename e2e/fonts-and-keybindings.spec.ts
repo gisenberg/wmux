@@ -931,3 +931,85 @@ test("recovers terminal link hover after a missed mouseup or window blur", async
     data: { data: "\u0003\u0015printf '\\033[?1000l\\033[?1002l\\033[?1006l'\r", cols: 100, rows: 30 },
   });
 });
+
+test("keeps links interactive in alternate screen after partial-region scrolling", async ({
+  page,
+  request,
+}, testInfo) => {
+  test.skip(testInfo.project.name !== "chromium", "desktop mouse hover and ctrl-click coverage");
+
+  let response = await request.get("/api/bootstrap");
+  let bootstrap = await response.json() as {
+    activeWorkspaceId: string;
+    workspaces: Array<{
+      id: string;
+      activeTabId: string;
+      tabs: Array<{ id: string; panes: Array<{ id: string }> }>;
+    }>;
+  };
+  if (bootstrap.workspaces.length === 0) {
+    response = await request.post("/api/workspaces", { data: { machineId: "local" } });
+    expect(response.ok()).toBeTruthy();
+    await page.reload();
+    response = await request.get("/api/bootstrap");
+    bootstrap = await response.json();
+  }
+
+  const workspace = bootstrap.workspaces.find(({ id }) => id === bootstrap.activeWorkspaceId)
+    ?? bootstrap.workspaces[0];
+  const tab = workspace.tabs.find(({ id }) => id === workspace.activeTabId) ?? workspace.tabs[0];
+  const pane = tab.panes[0];
+  const activePane = page.locator(".terminal-pane.active");
+  await expect(activePane).toHaveClass(/terminal-ready/, { timeout: 10_000 });
+
+  await request.post(`/api/panes/${pane.id}/input`, {
+    data: { data: "\u0003", cols: 100, rows: 30 },
+  });
+  await waitForSimulatedTerminalRoundTrip(page, 100);
+
+  // Enter alternate screen, scroll inside a partial scroll region (DECSTBM) so
+  // ghostty-vt's raw SCROLLBACK_ROWS counter grows while alternate screen is
+  // active, then render a fresh link on row 1 — without the alternate-screen
+  // scrollback guard, hover and Ctrl+Click shift into an empty/out-of-bounds row.
+  const drawAltRegion = await request.post(`/api/panes/${pane.id}/input`, {
+    data: {
+      data: "printf '\\033[?1049h\\033[1;10r\\033[10;1H\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\033[r\\033[Hhttps://example.test/alt-scroll-region\\r\\n'\r",
+      cols: 100,
+      rows: 30,
+    },
+  });
+  expect(drawAltRegion.ok()).toBeTruthy();
+  await waitForSimulatedTerminalRoundTrip(page, 300);
+
+  const canvas = activePane.locator(".terminal-host canvas").first();
+  const box = await canvas.boundingBox();
+  expect(box).not.toBeNull();
+  const linkX = box!.x + 48;
+  const linkY = box!.y + 8;
+
+  // Intercept window.open so Ctrl+Click can be asserted without opening an external page.
+  await page.evaluate(() => {
+    const win = window as unknown as { __wmuxOpenedLinks?: string[] };
+    win.__wmuxOpenedLinks = [];
+    window.open = ((url?: string | URL) => {
+      win.__wmuxOpenedLinks?.push(String(url ?? ""));
+      return null;
+    }) as typeof window.open;
+  });
+
+  await page.mouse.move(linkX, linkY);
+  await expect(canvas).toHaveCSS("cursor", "pointer");
+
+  await page.keyboard.down("Control");
+  await page.mouse.click(linkX, linkY);
+  await page.keyboard.up("Control");
+
+  const opened = await page.evaluate(
+    () => (window as unknown as { __wmuxOpenedLinks?: string[] }).__wmuxOpenedLinks ?? [],
+  );
+  expect(opened).toContain("https://example.test/alt-scroll-region");
+
+  await request.post(`/api/panes/${pane.id}/input`, {
+    data: { data: "\u0003\u0015printf '\\033[?1049l'\r", cols: 100, rows: 30 },
+  });
+});

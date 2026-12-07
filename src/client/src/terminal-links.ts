@@ -14,6 +14,7 @@ export interface TerminalLinkLine {
 }
 
 export interface TerminalLinkBuffer {
+  type?: string;
   length: number;
   getLine(y: number): TerminalLinkLine | undefined;
 }
@@ -54,6 +55,7 @@ interface LinkDetectorInternals {
 }
 
 interface TerminalLinkWasmInternals {
+  isAlternateScreen?: () => boolean;
   getScrollbackLength?: () => number;
   getHyperlinkUri?: (row: number, col: number) => string | undefined;
   getScrollbackHyperlinkUri?: (row: number, col: number) => string | undefined;
@@ -472,6 +474,15 @@ export const openTerminalLinkUrl = (
   return true;
 };
 
+export const effectiveTerminalScrollbackLength = (
+  term: Pick<TerminalWithLinkSurface, "wasmTerm" | "buffer">,
+): number => {
+  if (term.wasmTerm?.isAlternateScreen?.() || term.buffer?.active?.type === "alternate") {
+    return 0;
+  }
+  return term.wasmTerm?.getScrollbackLength?.() ?? 0;
+};
+
 export const findTerminalLinkAtCell = (
   term: TerminalWithLinkSurface,
   col: number,
@@ -485,7 +496,7 @@ export const findTerminalLinkAtCell = (
   // Check OSC 8 hyperlinks first to match ghostty-web provider priority.
   const cell = line.getCell(col);
   if (cell && (cell.getHyperlinkId?.() ?? 0) > 0 && term.wasmTerm) {
-    const scrollbackLen = term.wasmTerm.getScrollbackLength?.() ?? 0;
+    const scrollbackLen = effectiveTerminalScrollbackLength(term);
     const screenRow = bufferRow - scrollbackLen;
     const uri =
       screenRow < 0
@@ -529,9 +540,9 @@ export const findTerminalLinkAtClientPoint = (
   if (typeof term.cols === "number" && col >= term.cols) return null;
   if (typeof term.rows === "number" && viewportRow >= term.rows) return null;
 
-  const scrollbackLen = term.wasmTerm?.getScrollbackLength?.() ?? 0;
+  const scrollbackLen = effectiveTerminalScrollbackLength(term);
   const rawViewportY = typeof term.getViewportY === "function" ? term.getViewportY() : (term.viewportY ?? 0);
-  const viewportY = Math.max(0, Math.floor(rawViewportY));
+  const viewportY = scrollbackLen > 0 ? Math.max(0, Math.floor(rawViewportY)) : 0;
   const bufferRow = scrollbackLen + viewportRow - viewportY;
   return findTerminalLinkAtCell(term, col, bufferRow);
 };
@@ -581,6 +592,27 @@ export const createWrappedUrlLinkProvider = (
 const isBuiltInUrlRegexProvider = (provider: ILinkProvider): boolean =>
   typeof (provider as { lineToText?: unknown }).lineToText === "function";
 
+const guardedWasmTerms = new WeakSet<object>();
+
+/**
+ * ghostty-vt's WASM `SCROLLBACK_ROWS` counter increments when a partial scroll
+ * region (DECSTBM) scrolls inside the alternate screen, even though the
+ * alternate buffer has no scrollback (`buffer.alternate.length === rows`).
+ * That shifts link hover, Ctrl+Click, OSC 8 lookup, selection, and scrollbar
+ * coordinates off-screen until a replay resets the terminal. Return 0 while
+ * the alternate screen is active so all coordinate math stays aligned.
+ */
+export const guardAlternateScreenScrollback = (term: TerminalWithLinkSurface): void => {
+  const wasmTerm = term.wasmTerm;
+  if (!wasmTerm || typeof wasmTerm.getScrollbackLength !== "function" || guardedWasmTerms.has(wasmTerm)) {
+    return;
+  }
+  const rawGetScrollbackLength = wasmTerm.getScrollbackLength.bind(wasmTerm);
+  wasmTerm.getScrollbackLength = () =>
+    wasmTerm.isAlternateScreen?.() ? 0 : rawGetScrollbackLength();
+  guardedWasmTerms.add(wasmTerm);
+};
+
 export const invalidateTerminalLinkCache = (term: Terminal): void => {
   const internalTerm = term as unknown as TerminalWithLinkDetector;
   internalTerm.linkDetector?.invalidateCache?.();
@@ -588,6 +620,7 @@ export const invalidateTerminalLinkCache = (term: Terminal): void => {
 
 export const installWrappedUrlLinkProvider = (term: Terminal): void => {
   const internalTerm = term as unknown as TerminalWithLinkDetector;
+  guardAlternateScreenScrollback(internalTerm);
   const provider = createWrappedUrlLinkProvider(internalTerm);
   const detector = internalTerm.linkDetector;
   if (detector && Array.isArray(detector.providers)) {
