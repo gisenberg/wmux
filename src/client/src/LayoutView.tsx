@@ -9,6 +9,7 @@ interface Props {
   inactiveTabStreaming: "suspend" | "live";
   tuiFrameRate: 15 | 30 | 60;
   terminalScrollMode: TerminalScrollMode;
+  singleClickInternalLinks?: boolean;
   keybindings: KeybindingMap;
   appleKeybindings: boolean;
   machines: MachineStatus[];
@@ -26,6 +27,7 @@ interface Props {
   onClosePane: (tabId: string, paneId: string) => void;
   onBell: (paneId: string) => void;
   onDismissMedia: (mediaId: string) => void;
+  onOpenLink?: (url: string) => boolean;
 }
 
 // Memoized: bootstrap resyncs preserve object identity for unchanged tabs
@@ -38,6 +40,7 @@ export const LayoutView = memo(function LayoutView({
   inactiveTabStreaming,
   tuiFrameRate,
   terminalScrollMode,
+  singleClickInternalLinks = false,
   keybindings,
   appleKeybindings,
   machines,
@@ -55,6 +58,7 @@ export const LayoutView = memo(function LayoutView({
   onClosePane,
   onBell,
   onDismissMedia,
+  onOpenLink,
 }: Props) {
   const [draftRatios, setDraftRatios] = useState<Record<string, number>>({});
   const dragRef = useRef<{
@@ -127,6 +131,7 @@ export const LayoutView = memo(function LayoutView({
           inactiveTabStreaming={inactiveTabStreaming}
           tuiFrameRate={tuiFrameRate}
           terminalScrollMode={terminalScrollMode}
+          singleClickInternalLinks={singleClickInternalLinks}
           keybindings={keybindings}
           appleKeybindings={appleKeybindings}
           unreadCount={unreadByPaneId.get(pane.id) ?? 0}
@@ -143,6 +148,7 @@ export const LayoutView = memo(function LayoutView({
           onClosePane={onClosePane}
           onBell={onBell}
           onDismissMedia={onDismissMedia}
+          onOpenLink={onOpenLink}
         />
       );
     }
@@ -186,6 +192,7 @@ interface LayoutPaneProps {
   inactiveTabStreaming: "suspend" | "live";
   tuiFrameRate: 15 | 30 | 60;
   terminalScrollMode: TerminalScrollMode;
+  singleClickInternalLinks: boolean;
   keybindings: KeybindingMap;
   appleKeybindings: boolean;
   unreadCount: number;
@@ -202,6 +209,7 @@ interface LayoutPaneProps {
   onClosePane: (tabId: string, paneId: string) => void;
   onBell: (paneId: string) => void;
   onDismissMedia: (mediaId: string) => void;
+  onOpenLink?: (url: string) => boolean;
 }
 
 // Bridges the tab-level callbacks to TerminalPane's pane-scoped props with
@@ -215,6 +223,7 @@ const LayoutPane = memo(function LayoutPane({
   inactiveTabStreaming,
   tuiFrameRate,
   terminalScrollMode,
+  singleClickInternalLinks,
   keybindings,
   appleKeybindings,
   unreadCount,
@@ -231,6 +240,7 @@ const LayoutPane = memo(function LayoutPane({
   onClosePane,
   onBell,
   onDismissMedia,
+  onOpenLink,
 }: LayoutPaneProps) {
   const paneId = pane.id;
   const onActivate = useCallback(() => onActivatePane(tabId, paneId), [onActivatePane, tabId, paneId]);
@@ -248,6 +258,7 @@ const LayoutPane = memo(function LayoutPane({
       inactiveTabStreaming={inactiveTabStreaming}
       tuiFrameRate={tuiFrameRate}
       terminalScrollMode={terminalScrollMode}
+      singleClickInternalLinks={singleClickInternalLinks}
       keybindings={keybindings}
       appleKeybindings={appleKeybindings}
       unreadCount={unreadCount}
@@ -264,6 +275,7 @@ const LayoutPane = memo(function LayoutPane({
       onClose={onClose}
       onBell={onPaneBell}
       onDismissMedia={onDismissMedia}
+      onOpenLink={onOpenLink}
     />
   );
 });

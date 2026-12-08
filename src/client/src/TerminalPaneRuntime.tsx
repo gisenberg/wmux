@@ -15,8 +15,12 @@ import {
   findTerminalLinkAtClientPoint,
   installWrappedUrlLinkProvider,
   invalidateTerminalLinkCache,
+  isSafeTerminalLinkUrl,
+  isSidePanelLinkUrl,
+  isSidePanelWebLinkUrl,
   isTouchLinkTapMatch,
   openTerminalLinkUrl,
+  parseFileTerminalLinkUrl,
   type PendingTouchLinkTap,
   type TerminalWithLinkSurface,
 } from "./terminal-links";
@@ -129,6 +133,7 @@ export interface TerminalPaneProps {
   inactiveTabStreaming: "suspend" | "live";
   tuiFrameRate: 15 | 30 | 60;
   terminalScrollMode: TerminalScrollMode;
+  singleClickInternalLinks?: boolean;
   keybindings: KeybindingMap;
   appleKeybindings: boolean;
   unreadCount: number;
@@ -145,6 +150,7 @@ export interface TerminalPaneProps {
   onClose: () => void;
   onBell: () => void;
   onDismissMedia: (mediaId: string) => void;
+  onOpenLink?: (url: string) => boolean;
 }
 
 const modalOwnsFocus = (): boolean =>
@@ -159,6 +165,7 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
   inactiveTabStreaming,
   tuiFrameRate,
   terminalScrollMode,
+  singleClickInternalLinks = false,
   keybindings,
   appleKeybindings,
   unreadCount,
@@ -175,6 +182,7 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
   onClose,
   onBell,
   onDismissMedia,
+  onOpenLink,
 }: TerminalPaneProps) {
   const colorScheme = useColorScheme();
   const colorSchemeRef = useRef(colorScheme);
@@ -202,6 +210,12 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
   const synchronizedOutputRef = useRef<SynchronizedOutputState>(createSynchronizedOutputState());
   const shellCursorPlacementRef = useRef(false);
   const onActivateRef = useRef(onActivate);
+  const onOpenLinkRef = useRef(onOpenLink);
+  const singleClickInternalLinksRef = useRef(singleClickInternalLinks);
+  const paneCwdRef = useRef(pane.cwd);
+  // File links preview the wmux server's filesystem, so only panes on the
+  // server's own machine may resolve them.
+  const paneLocalFilesRef = useRef(false);
   const activeRef = useRef(active);
   const focusSignalRef = useRef(focusSignal);
   const appliedFocusSignalRef = useRef(0);
@@ -220,6 +234,7 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
   const [mobilePasteFallback, setMobilePasteFallback] = useState<string | null>(null);
   const [mobilePasteReading, setMobilePasteReading] = useState(false);
   const [tappedTerminalLink, setTappedTerminalLink] = useState<string | null>(null);
+  const [linkContextMenu, setLinkContextMenu] = useState<{ url: string; x: number; y: number } | null>(null);
   const visibleMediaItems = mediaItems;
 
   useEffect(() => {
@@ -236,12 +251,61 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
   }, [active, tappedTerminalLink]);
 
   useEffect(() => {
+    if (!linkContextMenu) return;
+    if (!active) {
+      setLinkContextMenu(null);
+      return;
+    }
+    const handlePointerDown = (event: PointerEvent) => {
+      if (event.target instanceof Element && event.target.closest(".terminal-link-context-menu")) {
+        return;
+      }
+      setLinkContextMenu(null);
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        setLinkContextMenu(null);
+      }
+    };
+    const closeMenu = () => setLinkContextMenu(null);
+    document.addEventListener("pointerdown", handlePointerDown, true);
+    document.addEventListener("keydown", handleKeyDown, true);
+    window.addEventListener("blur", closeMenu);
+    window.addEventListener("resize", closeMenu);
+    return () => {
+      document.removeEventListener("pointerdown", handlePointerDown, true);
+      document.removeEventListener("keydown", handleKeyDown, true);
+      window.removeEventListener("blur", closeMenu);
+      window.removeEventListener("resize", closeMenu);
+    };
+  }, [active, linkContextMenu]);
+
+  useEffect(() => {
     colorSchemeRef.current = colorScheme;
   }, [colorScheme]);
 
   useEffect(() => {
     onActivateRef.current = onActivate;
   }, [onActivate]);
+
+  useEffect(() => {
+    onOpenLinkRef.current = onOpenLink;
+  }, [onOpenLink]);
+
+  useEffect(() => {
+    singleClickInternalLinksRef.current = singleClickInternalLinks;
+  }, [singleClickInternalLinks]);
+
+  useEffect(() => {
+    paneCwdRef.current = pane.cwd;
+  }, [pane.cwd]);
+
+  useEffect(() => {
+    paneLocalFilesRef.current =
+      machines.find((machine) => machine.id === pane.machineId)?.kind === "local";
+  }, [machines, pane.machineId]);
 
   useEffect(() => {
     tuiFrameRateRef.current = tuiFrameRate;
@@ -326,6 +390,8 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
     let rectangularSelection: RectangularSelection | undefined;
     let contextMenuSelection = "";
     let pendingCursorPlacement: { sequence: string; x: number; y: number } | null = null;
+    let primaryPointerDownPoint: { x: number; y: number } | null = null;
+    let pendingPlainSidePanelLink: { url: string; x: number; y: number; at: number } | null = null;
     let browserPrimaryMouseGesture = false;
     let contextCopyBridge: HTMLTextAreaElement | undefined;
     let contextCopyBridgeTimer: number | undefined;
@@ -1256,6 +1322,7 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
               term as unknown as TerminalWithLinkSurface,
               event.clientX,
               event.clientY,
+              { getCwd: () => paneCwdRef.current, localFiles: () => paneLocalFilesRef.current },
             );
             if (url) {
               pendingTouchLinkTap = { url, x: event.clientX, y: event.clientY, at: Date.now() };
@@ -1292,6 +1359,7 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
             term as unknown as TerminalWithLinkSurface,
             touch.clientX,
             touch.clientY,
+            { getCwd: () => paneCwdRef.current, localFiles: () => paneLocalFilesRef.current },
           );
           if (url) {
             pendingTouchLinkTap = { url, x: touch.clientX, y: touch.clientY, at: Date.now() };
@@ -1299,33 +1367,75 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
             event.stopPropagation();
           }
         };
+        const openResolvedTerminalLink = (url: string) => {
+          if (onOpenLinkRef.current?.(url)) return;
+          openTerminalLinkUrl(url);
+        };
         terminalLinkClickListener = (event) => {
-          if (isInsideLinkBanner(event.target)) return;
+          if (
+            isInsideLinkBanner(event.target) ||
+            (event.target instanceof Element && event.target.closest(".terminal-link-context-menu"))
+          ) {
+            return;
+          }
           if (isTouchLinkTapMatch(pendingTouchLinkTap, event.clientX, event.clientY)) {
             const url = pendingTouchLinkTap!.url;
             pendingTouchLinkTap = null;
             event.preventDefault();
             event.stopPropagation();
-            openTerminalLinkUrl(url);
+            openResolvedTerminalLink(url);
             return;
           }
           const hasModifier = event.ctrlKey || event.metaKey;
+          const isPlainClick =
+            event.button === 0 && !hasModifier && !event.shiftKey && !event.altKey;
+          if (isPlainClick && singleClickInternalLinksRef.current && pendingPlainSidePanelLink) {
+            const candidate = pendingPlainSidePanelLink;
+            pendingPlainSidePanelLink = null;
+            if (
+              Date.now() - candidate.at <= 500 &&
+              Math.hypot(event.clientX - candidate.x, event.clientY - candidate.y) <= 4 &&
+              !term.getSelection() &&
+              !rectangularSelection?.text
+            ) {
+              event.preventDefault();
+              event.stopPropagation();
+              onOpenLinkRef.current?.(candidate.url);
+              return;
+            }
+          }
           const isCoarsePlainTap =
-            !hasModifier
-            && !event.shiftKey
-            && !event.altKey
-            && Boolean(window.matchMedia?.("(pointer: coarse)")?.matches);
-          if (!hasModifier && !isCoarsePlainTap) return;
+            isPlainClick && Boolean(window.matchMedia?.("(pointer: coarse)")?.matches);
+          const allowPlainDesktopClick = isPlainClick && singleClickInternalLinksRef.current;
+          if (!hasModifier && !isCoarsePlainTap && !allowPlainDesktopClick) return;
           const url = findTerminalLinkAtClientPoint(
             term as unknown as TerminalWithLinkSurface,
             event.clientX,
             event.clientY,
+            { getCwd: () => paneCwdRef.current, localFiles: () => paneLocalFilesRef.current },
           );
           if (!url) return;
+          if (!hasModifier && !isCoarsePlainTap) {
+            const dragged =
+              primaryPointerDownPoint !== null &&
+              Math.hypot(event.clientX - primaryPointerDownPoint.x, event.clientY - primaryPointerDownPoint.y) > 4;
+            if (
+              dragged ||
+              Boolean(term.getSelection()) ||
+              Boolean(rectangularSelection?.text) ||
+              !isSidePanelLinkUrl(url, window.location.hostname)
+            ) {
+              return;
+            }
+            event.preventDefault();
+            event.stopPropagation();
+            onOpenLinkRef.current?.(url);
+            return;
+          }
           event.preventDefault();
           event.stopPropagation();
           if (isCoarsePlainTap) setTappedTerminalLink(url);
-          openTerminalLinkUrl(url);
+          openResolvedTerminalLink(url);
         };
         touchHostShell.addEventListener("pointerdown", touchPointerDownListener);
         touchHostShell.addEventListener("pointermove", touchPointerMoveListener, { passive: false });
@@ -1335,7 +1445,14 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
         touchHostShell.addEventListener("click", terminalLinkClickListener, { capture: true });
       }
       term.open(containerRef.current);
-      installWrappedUrlLinkProvider(term);
+      installWrappedUrlLinkProvider(
+        term,
+        (url) => {
+          if (onOpenLinkRef.current?.(url)) return;
+          openTerminalLinkUrl(url);
+        },
+        { getCwd: () => paneCwdRef.current, localFiles: () => paneLocalFilesRef.current },
+      );
       rendererDevicePixelRatio = terminalRendererDevicePixelRatio(window.devicePixelRatio);
       term.setDevicePixelRatio(rendererDevicePixelRatio);
       if (predictionCanvasRef.current) {
@@ -1411,6 +1528,12 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
 
       mouseDownListener = (event) => {
         if (isTouchLinkTapMatch(pendingTouchLinkTap, event.clientX, event.clientY)) return;
+        pendingPlainSidePanelLink = null;
+        if (event.button === 0 && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+          primaryPointerDownPoint = { x: event.clientX, y: event.clientY };
+        } else {
+          primaryPointerDownPoint = null;
+        }
         if (event.button === 0 && !event.altKey && !event.ctrlKey) rectangularSelection?.clear();
         if (event.button === 2 || (event.button === 0 && event.ctrlKey)) {
           contextMenuSelection = term.getSelection();
@@ -1428,6 +1551,8 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
         const hadBrowserGesture = browserPrimaryMouseGesture;
         browserPrimaryMouseGesture = false;
         pendingCursorPlacement = null;
+        primaryPointerDownPoint = null;
+        pendingPlainSidePanelLink = null;
         const selectionManager = terminalSelectionManager(term);
         if ((hadBrowserGesture || selectionManager?.isSelecting?.()) && selectionManager?.finishMouseSelection) {
           selectionManager.finishMouseSelection(
@@ -1506,6 +1631,39 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
         }
         const pending = pendingCursorPlacement;
         pendingCursorPlacement = null;
+        const downPoint = primaryPointerDownPoint;
+        const isUnmodifiedShortClick =
+          event.button === 0 &&
+          !event.ctrlKey &&
+          !event.metaKey &&
+          !event.shiftKey &&
+          !event.altKey &&
+          downPoint !== null &&
+          Math.hypot(event.clientX - downPoint.x, event.clientY - downPoint.y) <= 4 &&
+          !selectionPosition &&
+          !term.getSelection() &&
+          !rectangularSelection?.text;
+        if (isUnmodifiedShortClick && singleClickInternalLinksRef.current) {
+          const clickedLink = findTerminalLinkAtClientPoint(
+            term as unknown as TerminalWithLinkSurface,
+            event.clientX,
+            event.clientY,
+            { getCwd: () => paneCwdRef.current, localFiles: () => paneLocalFilesRef.current },
+          );
+          if (clickedLink && isSidePanelLinkUrl(clickedLink, window.location.hostname)) {
+            pendingPlainSidePanelLink = {
+              url: clickedLink,
+              x: event.clientX,
+              y: event.clientY,
+              at: Date.now(),
+            };
+            if (browserGesture) {
+              event.preventDefault();
+              event.stopImmediatePropagation();
+            }
+            return;
+          }
+        }
         if (pending && event.button === 0) {
           const dragged = Math.hypot(event.clientX - pending.x, event.clientY - pending.y) > 4;
           if (!dragged && !term.getSelection()) {
@@ -1535,14 +1693,30 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
       };
       document.addEventListener("mouseup", mouseGestureEndListener);
       document.addEventListener("dragstart", mouseGestureDragStartListener);
-      contextMenuListener = () => {
+      contextMenuListener = (event) => {
         resetStaleMouseGestures();
         const selection = rectangularSelection?.text || term.getSelection() || contextMenuSelection;
         contextMenuSelection = "";
         if (!selection) {
           clearContextCopyBridge();
+          if (!event.shiftKey) {
+            const linkUrl = findTerminalLinkAtClientPoint(
+              term as unknown as TerminalWithLinkSurface,
+              event.clientX,
+              event.clientY,
+              { getCwd: () => paneCwdRef.current, localFiles: () => paneLocalFilesRef.current },
+            );
+            if (linkUrl) {
+              event.preventDefault();
+              event.stopPropagation();
+              setLinkContextMenu({ url: linkUrl, x: event.clientX, y: event.clientY });
+              return;
+            }
+          }
+          setLinkContextMenu(null);
           return;
         }
+        setLinkContextMenu(null);
         prepareContextCopyBridge(selection);
       };
       term.element?.addEventListener("contextmenu", contextMenuListener, { capture: true });
@@ -2056,7 +2230,12 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
         ref={terminalHostShellRef}
         className="terminal-host-shell"
         onPointerDown={(event) => {
-          if (event.target instanceof Element && event.target.closest(".terminal-link-banner")) return;
+          if (
+            event.target instanceof Element &&
+            event.target.closest(".terminal-link-banner, .terminal-link-context-menu")
+          ) {
+            return;
+          }
           onActivate();
           if (event.pointerType !== "touch") terminalRef.current?.focus();
         }}
@@ -2079,16 +2258,35 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
         ) : null}
         {tappedTerminalLink ? (
           <div className="terminal-link-banner" role="region" aria-label="Detected terminal link">
-            <a
-              className="terminal-link-open"
-              href={tappedTerminalLink}
-              target="_blank"
-              rel="noopener noreferrer"
-              aria-label="Open link"
-              onClick={() => setTappedTerminalLink(null)}
-            >
-              [OPEN]
-            </a>
+            {isSafeTerminalLinkUrl(tappedTerminalLink) ? (
+              <a
+                className="terminal-link-open"
+                href={tappedTerminalLink}
+                target="_blank"
+                rel="noopener noreferrer"
+                aria-label="Open link"
+                onClick={(event) => {
+                  if (onOpenLinkRef.current?.(tappedTerminalLink)) {
+                    event.preventDefault();
+                  }
+                  setTappedTerminalLink(null);
+                }}
+              >
+                [OPEN]
+              </a>
+            ) : (
+              <button
+                type="button"
+                className="terminal-link-open"
+                aria-label="Open link"
+                onClick={() => {
+                  onOpenLinkRef.current?.(tappedTerminalLink);
+                  setTappedTerminalLink(null);
+                }}
+              >
+                [OPEN]
+              </button>
+            )}
             <span className="terminal-link-url" title={tappedTerminalLink}>{tappedTerminalLink}</span>
             <button
               type="button"
@@ -2111,6 +2309,131 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
             </button>
           </div>
         ) : null}
+        {linkContextMenu ? (() => {
+          const parsedFile = parseFileTerminalLinkUrl(linkContextMenu.url);
+          const isLocalWeb =
+            !parsedFile && isSidePanelWebLinkUrl(linkContextMenu.url, window.location.hostname);
+          const pathWithLine = parsedFile
+            ? parsedFile.startLine !== undefined
+              ? parsedFile.endLine !== undefined && parsedFile.endLine !== parsedFile.startLine
+                ? `${parsedFile.path}:${parsedFile.startLine}-${parsedFile.endLine}`
+                : parsedFile.column !== undefined
+                  ? `${parsedFile.path}:${parsedFile.startLine}:${parsedFile.column}`
+                  : `${parsedFile.path}:${parsedFile.startLine}`
+              : null
+            : null;
+          const menuWidth = 232;
+          const menuHeight = parsedFile ? (pathWithLine ? 168 : 134) : isLocalWeb ? 134 : 100;
+          const left = Math.max(8, Math.min(linkContextMenu.x, window.innerWidth - menuWidth - 8));
+          const top = Math.max(8, Math.min(linkContextMenu.y, window.innerHeight - menuHeight - 8));
+          const labelPreview = parsedFile ? parsedFile.path : linkContextMenu.url;
+          const closeAndFocus = () => {
+            setLinkContextMenu(null);
+            terminalRef.current?.focus();
+          };
+          return (
+            <div
+              className="terminal-link-context-menu"
+              role="menu"
+              aria-label="Terminal link actions"
+              style={{ left: `${left}px`, top: `${top}px` }}
+              onContextMenu={(event) => event.preventDefault()}
+            >
+              <div className="terminal-link-context-header" title={labelPreview}>
+                {labelPreview}
+              </div>
+              {parsedFile || isLocalWeb ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="terminal-link-context-item"
+                  onClick={() => {
+                    onOpenLinkRef.current?.(linkContextMenu.url);
+                    closeAndFocus();
+                  }}
+                >
+                  Open in Side Panel
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="terminal-link-context-item"
+                  onClick={() => {
+                    openTerminalLinkUrl(linkContextMenu.url);
+                    closeAndFocus();
+                  }}
+                >
+                  Open Link
+                </button>
+              )}
+              {isLocalWeb ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="terminal-link-context-item"
+                  onClick={() => {
+                    openTerminalLinkUrl(linkContextMenu.url);
+                    closeAndFocus();
+                  }}
+                >
+                  Open in New Tab
+                </button>
+              ) : null}
+              {parsedFile ? (
+                <>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="terminal-link-context-item"
+                    onClick={() => {
+                      void writeBrowserClipboard(parsedFile.path).catch(() => undefined);
+                      closeAndFocus();
+                    }}
+                  >
+                    Copy Path
+                  </button>
+                  {pathWithLine ? (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="terminal-link-context-item"
+                      onClick={() => {
+                        void writeBrowserClipboard(pathWithLine).catch(() => undefined);
+                        closeAndFocus();
+                      }}
+                    >
+                      Copy Path with Line
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="terminal-link-context-item"
+                    onClick={() => {
+                      void writeBrowserClipboard(parsedFile.url).catch(() => undefined);
+                      closeAndFocus();
+                    }}
+                  >
+                    Copy file:// URL
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="terminal-link-context-item"
+                  onClick={() => {
+                    void writeBrowserClipboard(linkContextMenu.url).catch(() => undefined);
+                    closeAndFocus();
+                  }}
+                >
+                  Copy URL
+                </button>
+              )}
+            </div>
+          );
+        })() : null}
         {graphicsDiagnostic ? (
           <div className="terminal-graphics-diagnostic" role="status" aria-live="polite">
             <span>

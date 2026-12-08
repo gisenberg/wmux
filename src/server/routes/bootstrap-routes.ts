@@ -93,6 +93,7 @@ export const bootstrapRoutes: readonly ApiRoute[] = [
         tuiFrameRate?: WmuxSettings["tuiFrameRate"];
         terminalScrollMode?: WmuxSettings["terminalScrollMode"];
         groupSidebarSessionsByHost?: boolean;
+        singleClickInternalLinks?: boolean;
         machineAliases?: Record<string, string>;
         collapsedWorkspaceIds?: string[];
         favoriteWorkspaceIds?: string[];
@@ -105,6 +106,7 @@ export const bootstrapRoutes: readonly ApiRoute[] = [
         tuiFrameRate: body.tuiFrameRate,
         terminalScrollMode: body.terminalScrollMode,
         groupSidebarSessionsByHost: body.groupSidebarSessionsByHost,
+        singleClickInternalLinks: body.singleClickInternalLinks,
         machineAliases: body.machineAliases,
         collapsedWorkspaceIds: body.collapsedWorkspaceIds,
         favoriteWorkspaceIds: body.favoriteWorkspaceIds,

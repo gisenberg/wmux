@@ -8,6 +8,8 @@ import {
   useRef,
   useState,
   type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
 } from "react";
 import { GripVertical, PanelLeftClose, PanelLeftOpen, X } from "lucide-react";
 import { api, modalSettingsUpdate, UnauthorizedError, WorkspaceReorderConflictError } from "./api";
@@ -32,6 +34,23 @@ import { colorSchemeById, colorSchemeCssVariables } from "./color-schemes";
 // boot screen owns the initial Ghostty startup while the API bootstrap runs.
 const LayoutView = lazy(() => import("./LayoutView").then((m) => ({ default: m.LayoutView })));
 
+const DEFAULT_PREVIEW_PANEL_WIDTH = 520;
+const MIN_PREVIEW_PANEL_WIDTH = 280;
+const PREVIEW_PANEL_WIDTH_STORAGE_KEY = "wmux.previewPanelWidth";
+
+const loadPreviewPanelWidth = (): number => {
+  try {
+    const raw = window.localStorage.getItem(PREVIEW_PANEL_WIDTH_STORAGE_KEY);
+    const parsed = raw ? Number.parseInt(raw, 10) : Number.NaN;
+    if (Number.isFinite(parsed) && parsed >= MIN_PREVIEW_PANEL_WIDTH && parsed <= 1600) {
+      return parsed;
+    }
+  } catch {
+    // Ignore storage failures
+  }
+  return DEFAULT_PREVIEW_PANEL_WIDTH;
+};
+
 const automaticNameStatus = (source: "default" | "auto" | "user" | undefined): string =>
   source === "user"
     ? "a custom name pinned by you"
@@ -55,6 +74,12 @@ import { applyClientViewToState, loadActivePaneSelections, loadActiveTabSelectio
 import { compactMiddlePath, normalizeUserPath } from "./path-display";
 import { formatSessionReference } from "./session-reference";
 import { ScreenStreamViewer } from "./ScreenStream";
+import { PreviewSidePanel, type WorkspacePreviewEntry } from "./PreviewSidePanel";
+import {
+  isSidePanelWebLinkUrl,
+  openTerminalLinkUrl,
+  parseFileTerminalLinkUrl,
+} from "./terminal-links";
 import { Toasts, useToasts } from "./Toasts";
 import { hidePendingWorkspaceCloses } from "./workspace-close";
 import { WORKSPACE_CLOSE_GRACE_MS } from "../../shared/workspace-close";
@@ -297,6 +322,16 @@ export function AppShell() {
   const [streamOpen, setStreamOpen] = useState(false);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [codexTasksOpen, setCodexTasksOpen] = useState(false);
+  const [previewByWorkspaceId, setPreviewByWorkspaceId] = useState<Record<string, WorkspacePreviewEntry>>({});
+  const [previewPanelWidth, setPreviewPanelWidth] = useState<number>(loadPreviewPanelWidth);
+  const [previewResizing, setPreviewResizing] = useState(false);
+  const workspaceStageRef = useRef<HTMLDivElement | null>(null);
+  const previewResizeDragRef = useRef<{
+    pointerId: number;
+    stageRight: number;
+    maxWidth: number;
+    width: number;
+  } | null>(null);
   const [doctorReport, setDoctorReport] = useState<DoctorReport | null>(null);
   const [doctorLoading, setDoctorLoading] = useState(false);
   const [doctorError, setDoctorError] = useState("");
@@ -440,6 +475,208 @@ export function AppShell() {
   const activeWorkspace = useMemo(
     () => state?.workspaces.find((workspace) => workspace.id === state.activeWorkspaceId) ?? state?.workspaces[0],
     [state],
+  );
+  const activeWorkspaceIdRef = useRef<string | null>(null);
+  activeWorkspaceIdRef.current = activeWorkspace?.id ?? null;
+  const activePreview = activeWorkspace ? (previewByWorkspaceId[activeWorkspace.id] ?? null) : null;
+  const activePreviewOpen = Boolean(activePreview);
+
+  useEffect(() => {
+    const frame = window.requestAnimationFrame(() => {
+      window.dispatchEvent(new Event("resize"));
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [activePreviewOpen]);
+
+  const handleOpenTerminalLink = useCallback((url: string): boolean => {
+    const workspaceId = activeWorkspaceIdRef.current;
+    if (!workspaceId) return false;
+    const parsedFile = parseFileTerminalLinkUrl(url);
+    if (parsedFile) {
+      window.getSelection()?.removeAllRanges();
+      setPreviewByWorkspaceId((current) => {
+        const previous = current[workspaceId];
+        const reloadNonce =
+          previous?.kind === "file" && previous.path === parsedFile.path
+            ? previous.reloadNonce + 1
+            : 1;
+        return {
+          ...current,
+          [workspaceId]: {
+            kind: "file",
+            url: parsedFile.url,
+            path: parsedFile.path,
+            ...(parsedFile.startLine !== undefined ? { startLine: parsedFile.startLine } : {}),
+            ...(parsedFile.endLine !== undefined ? { endLine: parsedFile.endLine } : {}),
+            reloadNonce,
+          },
+        };
+      });
+      return true;
+    }
+    if (isSidePanelWebLinkUrl(url, window.location.hostname)) {
+      const trimmed = url.trim();
+      window.getSelection()?.removeAllRanges();
+      setPreviewByWorkspaceId((current) => {
+        const previous = current[workspaceId];
+        const reloadNonce =
+          previous?.kind === "web" && previous.url === trimmed
+            ? previous.reloadNonce + 1
+            : 1;
+        return {
+          ...current,
+          [workspaceId]: {
+            kind: "web",
+            url: trimmed,
+            reloadNonce,
+          },
+        };
+      });
+      return true;
+    }
+    return false;
+  }, []);
+
+  const handleOpenPreviewPanelLink = useCallback((url: string) => {
+    if (handleOpenTerminalLink(url)) return;
+    openTerminalLinkUrl(url);
+  }, [handleOpenTerminalLink]);
+
+  const handleReloadActivePreview = useCallback(() => {
+    const workspaceId = activeWorkspaceIdRef.current;
+    if (!workspaceId) return;
+    setPreviewByWorkspaceId((current) => {
+      const existing = current[workspaceId];
+      if (!existing) return current;
+      return {
+        ...current,
+        [workspaceId]: {
+          ...existing,
+          reloadNonce: existing.reloadNonce + 1,
+        },
+      };
+    });
+  }, []);
+
+  const handleCloseActivePreview = useCallback(() => {
+    const workspaceId = activeWorkspaceIdRef.current;
+    if (!workspaceId) return;
+    setPreviewByWorkspaceId((current) => {
+      if (!current[workspaceId]) return current;
+      const next = { ...current };
+      delete next[workspaceId];
+      return next;
+    });
+  }, []);
+
+  const handleOpenPreviewExternal = useCallback((url: string) => {
+    openTerminalLinkUrl(url);
+  }, []);
+
+  const handleCopyPreviewText = useCallback((text: string) => {
+    void writeBrowserClipboard(text).catch(() => undefined);
+  }, []);
+
+  const persistPreviewWidth = useCallback((width: number) => {
+    try {
+      window.localStorage.setItem(PREVIEW_PANEL_WIDTH_STORAGE_KEY, String(Math.round(width)));
+    } catch {
+      // Ignore storage failures
+    }
+  }, []);
+
+  const clampPreviewWidth = useCallback((width: number, stageWidth?: number): number => {
+    const measuredStage = stageWidth ?? workspaceStageRef.current?.getBoundingClientRect().width ?? window.innerWidth;
+    const maxWidth = Math.max(MIN_PREVIEW_PANEL_WIDTH + 60, Math.floor(measuredStage * 0.78));
+    return Math.round(Math.min(maxWidth, Math.max(MIN_PREVIEW_PANEL_WIDTH, width)));
+  }, []);
+
+  const startPreviewResize = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    const stage = workspaceStageRef.current;
+    if (!stage) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const rect = stage.getBoundingClientRect();
+    const maxWidth = Math.max(MIN_PREVIEW_PANEL_WIDTH + 60, Math.floor(rect.width * 0.78));
+    const width = Math.round(Math.min(maxWidth, Math.max(MIN_PREVIEW_PANEL_WIDTH, rect.right - event.clientX)));
+    event.currentTarget.setPointerCapture(event.pointerId);
+    previewResizeDragRef.current = {
+      pointerId: event.pointerId,
+      stageRight: rect.right,
+      maxWidth,
+      width,
+    };
+    setPreviewResizing(true);
+    document.body.classList.add("preview-panel-resizing");
+    setPreviewPanelWidth(width);
+  }, []);
+
+  const movePreviewResize = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = previewResizeDragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    event.preventDefault();
+    const width = Math.round(Math.min(drag.maxWidth, Math.max(MIN_PREVIEW_PANEL_WIDTH, drag.stageRight - event.clientX)));
+    drag.width = width;
+    setPreviewPanelWidth(width);
+  }, []);
+
+  const finishPreviewResize = useCallback(() => {
+    const drag = previewResizeDragRef.current;
+    if (!drag) return;
+    previewResizeDragRef.current = null;
+    setPreviewResizing(false);
+    document.body.classList.remove("preview-panel-resizing");
+    persistPreviewWidth(drag.width);
+    window.requestAnimationFrame(() => window.dispatchEvent(new Event("resize")));
+  }, [persistPreviewWidth]);
+
+  const endPreviewResize = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = previewResizeDragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    event.preventDefault();
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+    finishPreviewResize();
+  }, [finishPreviewResize]);
+
+  useEffect(() => {
+    if (!previewResizing) return;
+    window.addEventListener("pointerup", finishPreviewResize);
+    window.addEventListener("pointercancel", finishPreviewResize);
+    window.addEventListener("blur", finishPreviewResize);
+    return () => {
+      window.removeEventListener("pointerup", finishPreviewResize);
+      window.removeEventListener("pointercancel", finishPreviewResize);
+      window.removeEventListener("blur", finishPreviewResize);
+    };
+  }, [finishPreviewResize, previewResizing]);
+
+  const onPreviewResizerKeyDown = useCallback((event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    event.preventDefault();
+    const delta = event.key === "ArrowLeft" ? 28 : -28;
+    setPreviewPanelWidth((current) => {
+      const next = clampPreviewWidth(current + delta);
+      persistPreviewWidth(next);
+      window.requestAnimationFrame(() => window.dispatchEvent(new Event("resize")));
+      return next;
+    });
+  }, [clampPreviewWidth, persistPreviewWidth]);
+
+  const resetPreviewWidth = useCallback(() => {
+    const stageWidth = workspaceStageRef.current?.getBoundingClientRect().width;
+    const next = clampPreviewWidth(stageWidth ? Math.round(stageWidth * 0.48) : DEFAULT_PREVIEW_PANEL_WIDTH, stageWidth);
+    setPreviewPanelWidth(next);
+    persistPreviewWidth(next);
+    window.requestAnimationFrame(() => window.dispatchEvent(new Event("resize")));
+  }, [clampPreviewWidth, persistPreviewWidth]);
+
+  useEffect(
+    () => () => {
+      document.body.classList.remove("preview-panel-resizing");
+    },
+    [],
   );
   const activeTab = activeWorkspace?.tabs.find((tab) => tab.id === activeWorkspace.activeTabId) ?? activeWorkspace?.tabs[0];
   const activePane = activeTab?.panes.find((pane) => pane.id === activeTab.activePaneId) ?? activeTab?.panes[0];
@@ -2257,45 +2494,87 @@ export function AppShell() {
             onOpenActions={openCommandPalette}
           />
         ) : activeTab ? (
-          <div className="layout-cache">
-            <Suspense fallback={null}>
-            {mountedTabViews.map((view) => {
-              const isActive = view.key === activeTabKey;
-              return (
+          <div
+            ref={workspaceStageRef}
+            className={`workspace-stage${activePreview ? " has-preview-panel" : ""}${previewResizing ? " preview-resizing" : ""}`}
+            style={{ "--wmux-preview-width": `${previewPanelWidth}px` } as CSSProperties}
+          >
+            <div className="layout-cache">
+              <Suspense fallback={null}>
+              {mountedTabViews.map((view) => {
+                const isActive = view.key === activeTabKey;
+                return (
+                  <div
+                    key={view.key}
+                    className={`layout-cache-item ${isActive ? "active" : "hidden"}`}
+                    aria-hidden={!isActive}
+                  >
+                    <LayoutView
+                      zoomed={zoomedTabId === view.tab.id}
+                      tab={view.tab}
+                      viewActive={isActive}
+                      inactiveTabStreaming={settings.inactiveTabStreaming}
+                      tuiFrameRate={settings.tuiFrameRate}
+                      terminalScrollMode={settings.terminalScrollMode}
+                      singleClickInternalLinks={settings.singleClickInternalLinks}
+                      keybindings={keybindings}
+                      appleKeybindings={appleKeybindings}
+                      machines={displayMachines}
+                      terminalFontFamily={state?.terminalFontFamily ?? DEFAULT_TERMINAL_FONT_FAMILY}
+                      terminalFontSize={settings.terminalFontSize}
+                      terminalScrollbackRows={persistedSettings.terminalScrollbackRows}
+                      unreadByPaneId={unreadByPaneId}
+                      mediaByPaneId={mediaByPaneId}
+                      focusActivePaneSignal={terminalFocusRequest?.key === view.key ? terminalFocusRequest.token : 0}
+                      onActivatePane={activatePaneInTab}
+                      onBell={recordPaneBell}
+                      onSplit={splitPaneInTab}
+                      onResizeSplit={resizeSplitInTab}
+                      onClosePane={requestClosePaneInTab}
+                      onDismissMedia={dismissMedia}
+                      onOpenLink={handleOpenTerminalLink}
+                      runsByPaneId={latestRunByPaneId}
+                      pendingPaneLabels={pendingPaneLabels}
+                    />
+                  </div>
+                );
+              })}
+              </Suspense>
+            </div>
+            {activePreview ? (
+              <>
                 <div
-                  key={view.key}
-                  className={`layout-cache-item ${isActive ? "active" : "hidden"}`}
-                  aria-hidden={!isActive}
+                  className="preview-panel-resizer"
+                  role="separator"
+                  aria-label="Resize side panel"
+                  aria-orientation="vertical"
+                  aria-valuemin={MIN_PREVIEW_PANEL_WIDTH}
+                  aria-valuenow={previewPanelWidth}
+                  tabIndex={0}
+                  title="Drag to resize side panel (double-click to reset)"
+                  draggable={false}
+                  onDragStart={(event) => event.preventDefault()}
+                  onPointerDown={startPreviewResize}
+                  onPointerMove={movePreviewResize}
+                  onPointerUp={endPreviewResize}
+                  onPointerCancel={endPreviewResize}
+                  onLostPointerCapture={endPreviewResize}
+                  onKeyDown={onPreviewResizerKeyDown}
+                  onDoubleClick={resetPreviewWidth}
                 >
-                  <LayoutView
-                    zoomed={zoomedTabId === view.tab.id}
-                    tab={view.tab}
-                    viewActive={isActive}
-                    inactiveTabStreaming={settings.inactiveTabStreaming}
-                    tuiFrameRate={settings.tuiFrameRate}
-                    terminalScrollMode={settings.terminalScrollMode}
-                    keybindings={keybindings}
-                    appleKeybindings={appleKeybindings}
-                    machines={displayMachines}
-                    terminalFontFamily={state?.terminalFontFamily ?? DEFAULT_TERMINAL_FONT_FAMILY}
-                    terminalFontSize={settings.terminalFontSize}
-                    terminalScrollbackRows={persistedSettings.terminalScrollbackRows}
-                    unreadByPaneId={unreadByPaneId}
-                    mediaByPaneId={mediaByPaneId}
-                    focusActivePaneSignal={terminalFocusRequest?.key === view.key ? terminalFocusRequest.token : 0}
-                    onActivatePane={activatePaneInTab}
-                    onBell={recordPaneBell}
-                    onSplit={splitPaneInTab}
-                    onResizeSplit={resizeSplitInTab}
-                    onClosePane={requestClosePaneInTab}
-                    onDismissMedia={dismissMedia}
-                    runsByPaneId={latestRunByPaneId}
-                    pendingPaneLabels={pendingPaneLabels}
-                  />
+                  <GripVertical size={13} className="preview-panel-resize-icon" aria-hidden="true" />
                 </div>
-              );
-            })}
-            </Suspense>
+                <PreviewSidePanel
+                  entry={activePreview}
+                  draggingResize={previewResizing}
+                  onReload={handleReloadActivePreview}
+                  onClose={handleCloseActivePreview}
+                  onOpenExternal={handleOpenPreviewExternal}
+                  onCopyText={handleCopyPreviewText}
+                  onOpenLink={handleOpenPreviewPanelLink}
+                />
+              </>
+            ) : null}
           </div>
         ) : (
           <EmptyWorkspaceView

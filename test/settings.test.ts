@@ -36,6 +36,7 @@ test("legacy settings migrate while preserving normalized values", () => {
       tuiFrameRate: 15,
       terminalScrollMode: "batched",
       groupSidebarSessionsByHost: true,
+      singleClickInternalLinks: false,
       machineAliases: { local: "Home" },
       collapsedWorkspaceIds: [],
       favoriteWorkspaceIds: [],
@@ -90,6 +91,7 @@ test("version 1 and version 2 settings migrate to inactive tab suspension", () =
       tuiFrameRate: 15,
       terminalScrollMode: "batched",
       groupSidebarSessionsByHost: true,
+      singleClickInternalLinks: false,
       machineAliases: { local: "Home" },
       collapsedWorkspaceIds: [],
       favoriteWorkspaceIds: [],
@@ -194,5 +196,18 @@ test("version 7 settings migrate sidebar host grouping and preserve false", () =
     assert.equal(JSON.parse(fs.readFileSync(filePath, "utf8")).groupSidebarSessionsByHost, false);
     fs.writeFileSync(filePath, JSON.stringify({ schemaVersion: CURRENT_SETTINGS_SCHEMA_VERSION, groupSidebarSessionsByHost: "invalid" }));
     assert.equal(new SettingsStore(filePath).snapshot().groupSidebarSessionsByHost, true);
+  });
+});
+
+test("version 8 settings migrate single-click internal links and preserve true", () => {
+  withTempSettings((filePath) => {
+    fs.writeFileSync(filePath, JSON.stringify({ schemaVersion: 8 }));
+    assert.equal(new SettingsStore(filePath).snapshot().singleClickInternalLinks, false);
+    const store = new SettingsStore(filePath);
+    store.update({ singleClickInternalLinks: true });
+    assert.equal(store.snapshot().singleClickInternalLinks, true);
+    assert.equal(JSON.parse(fs.readFileSync(filePath, "utf8")).singleClickInternalLinks, true);
+    fs.writeFileSync(filePath, JSON.stringify({ schemaVersion: CURRENT_SETTINGS_SCHEMA_VERSION, singleClickInternalLinks: "invalid" }));
+    assert.equal(new SettingsStore(filePath).snapshot().singleClickInternalLinks, false);
   });
 });

@@ -110,6 +110,17 @@ const URL_SCHEME_PREFIX =
   /^(?:(?:mailto:|tel:|magnet:|news:)|([a-z][a-z0-9+.-]{1,31}):\/\/)/i;
 const URL_REGEX =
   /(?<![a-z0-9_+-])(?:(?:mailto:|tel:|magnet:|news:)|([a-z][a-z0-9+.-]{1,31}):\/\/)[\w\-.~:\/?#@!$&*+,;=%()]+/gi;
+const LOCAL_FILE_EXT_PATTERN =
+  "md|markdown|mdx|html|htm|txt|log|json|jsonl|yaml|yml|toml|ini|conf|cfg|csv|tsv|xml|svg|png|jpe?g|gif|webp|avif|bmp|ico|pdf|tsx?|jsx?|mjs|cjs|py|sh|bash|zsh|css|scss|rs|go|c|h|cpp|hpp|java|rb|sql|diff|patch|service|timer";
+const LOCAL_FILE_ANCHOR_PATTERN = "(?::(\\d+)(?:-(\\d+)|:(\\d+))?|#(L?\\d+(?:-L?\\d+)?))?";
+const LOCAL_FILE_PATH_REGEX = new RegExp(
+  `(?<![a-zA-Z0-9_./:~-])(\\/(?:[A-Za-z0-9._@+-]+\\/)+[A-Za-z0-9._@+-]+\\.(?:${LOCAL_FILE_EXT_PATTERN}))${LOCAL_FILE_ANCHOR_PATTERN}(?![A-Za-z0-9_./:-])`,
+  "gi",
+);
+const RELATIVE_FILE_PATH_REGEX = new RegExp(
+  `(?<![a-zA-Z0-9_./:~-])((?:~\\/|\\.\\/|(?![0-9]+\\/)[A-Za-z0-9._@+-]+\\/)(?:[A-Za-z0-9._@+-]+\\/)*[A-Za-z0-9._@+-]+\\.(?:${LOCAL_FILE_EXT_PATTERN}))${LOCAL_FILE_ANCHOR_PATTERN}(?![A-Za-z0-9_./:-])`,
+  "gi",
+);
 const URL_CONT_REGEX = /^[\w\-.~:\/?#@!$&*+,;=%()]+/;
 const TRAILING_PUNCTUATION = /[.,;!?\]]+$/;
 const URL_SYNTAX_CHAR = /[/?&=+%_~#@:0-9-]/;
@@ -300,10 +311,62 @@ const isPositionInsideRange = (
   return true;
 };
 
+export interface TerminalLinkLookupOptions {
+  cwd?: string;
+  getCwd?: () => string | undefined;
+  /**
+   * File links open through /api/file-preview, which reads the wmux server's
+   * own filesystem. Enable them only for panes running on that machine so a
+   * path printed by an SSH or Windows pane never previews a same-named server
+   * file. Defaults to disabled.
+   */
+  localFiles?: boolean | (() => boolean);
+}
+
+const allowsLocalFileLinks = (options?: TerminalLinkLookupOptions): boolean => {
+  const value = options?.localFiles;
+  return typeof value === "function" ? value() : value === true;
+};
+
+const resolveLookupCwd = (options?: TerminalLinkLookupOptions): string | undefined => {
+  const raw = (options?.getCwd ? options.getCwd() : options?.cwd)?.trim();
+  if (!raw || !raw.startsWith("/")) return undefined;
+  return raw.replace(/\/+$/, "") || "/";
+};
+
+const inferHomeDirFromCwd = (cwd: string): string | undefined => {
+  const match = /^(\/(?:home|Users)\/[^/]+)(?:\/|$)/.exec(cwd);
+  return match?.[1];
+};
+
+const encodeLocalPathToFileUrl = (
+  absolutePath: string,
+  colonLine?: string,
+  colonEnd?: string,
+  colonCol?: string,
+  hashAnchor?: string,
+): string => {
+  const encodedPath = absolutePath
+    .split("/")
+    .map((segment) => encodeURIComponent(segment))
+    .join("/");
+  let fileUrl = `file://${encodedPath}`;
+  if (hashAnchor) {
+    fileUrl += `#${hashAnchor}`;
+  } else if (colonLine && colonEnd) {
+    fileUrl += `#L${colonLine}-L${colonEnd}`;
+  } else if (colonLine) {
+    fileUrl += colonCol ? `:${colonLine}:${colonCol}` : `:${colonLine}`;
+  }
+  return fileUrl;
+};
+
 export const findTerminalUrlLinks = (
   buffer: TerminalLinkBuffer,
   targetRow: number,
+  options?: TerminalLinkLookupOptions,
 ): TerminalUrlLinkMatch[] => {
+  const localFileLinks = allowsLocalFileLinks(options);
   const rowCache = new Map<number, RowGeometry | null>();
   const getRow = (row: number): RowGeometry | null => {
     if (!rowCache.has(row)) rowCache.set(row, inspectRow(buffer, row));
@@ -338,7 +401,12 @@ export const findTerminalUrlLinks = (
     let match = URL_REGEX.exec(scanSlice);
     while (match !== null) {
       const hierarchicalScheme = match[1]?.toLowerCase();
-      if (hierarchicalScheme && BLOCKED_URL_SCHEMES.has(hierarchicalScheme)) {
+      if (
+        hierarchicalScheme &&
+        (hierarchicalScheme === "file"
+          ? !localFileLinks
+          : BLOCKED_URL_SCHEMES.has(hierarchicalScheme))
+      ) {
         match = URL_REGEX.exec(scanSlice);
         continue;
       }
@@ -462,7 +530,7 @@ export const findTerminalUrlLinks = (
       }
 
       const assembled = trimAssembledUrl(segments);
-      if (assembled) {
+      if (assembled && isClickableTerminalLinkUrl(assembled.text)) {
         found.push({
           text: assembled.text,
           range: {
@@ -473,6 +541,94 @@ export const findTerminalUrlLinks = (
       }
 
       match = URL_REGEX.exec(scanSlice);
+    }
+
+    // Also detect standalone POSIX file paths (absolute /path/to/file.ext, or
+    // relative ./file.md / dir/file.html / ~/file.md when pane cwd is known)
+    // with optional :line, :line:col, :start-end, or #Lstart-Lend anchors.
+    if (row === targetRow && localFileLinks) {
+      const pushPathMatch = (
+        filePath: string,
+        startCol: number,
+        endCol: number,
+        colonLine?: string,
+        colonEnd?: string,
+        colonCol?: string,
+        hashAnchor?: string,
+      ) => {
+        const overlapsExisting = found.some(
+          (existing) =>
+            isPositionInsideRange(startCol, row, existing.range) ||
+            isPositionInsideRange(endCol, row, existing.range) ||
+            (existing.range.start.y === row &&
+              existing.range.end.y === row &&
+              existing.range.start.x >= startCol &&
+              existing.range.end.x <= endCol),
+        );
+        if (overlapsExisting || filePath.includes("/../") || filePath.endsWith("/..")) return;
+        const fileUrl = encodeLocalPathToFileUrl(filePath, colonLine, colonEnd, colonCol, hashAnchor);
+        if (isSidePanelFileLinkUrl(fileUrl)) {
+          found.push({
+            text: fileUrl,
+            range: {
+              start: { x: startCol, y: row },
+              end: { x: endCol, y: row },
+            },
+          });
+        }
+      };
+
+      LOCAL_FILE_PATH_REGEX.lastIndex = 0;
+      let pathMatch = LOCAL_FILE_PATH_REGEX.exec(scanSlice);
+      while (pathMatch !== null) {
+        const rawMatch = pathMatch[0];
+        const filePath = pathMatch[1];
+        if (filePath) {
+          pushPathMatch(
+            filePath,
+            scanStart + pathMatch.index,
+            scanStart + pathMatch.index + rawMatch.length - 1,
+            pathMatch[2],
+            pathMatch[3],
+            pathMatch[4],
+            pathMatch[5],
+          );
+        }
+        pathMatch = LOCAL_FILE_PATH_REGEX.exec(scanSlice);
+      }
+
+      const cwd = resolveLookupCwd(options);
+      if (cwd) {
+        const homeDir = inferHomeDirFromCwd(cwd);
+        RELATIVE_FILE_PATH_REGEX.lastIndex = 0;
+        let relMatch = RELATIVE_FILE_PATH_REGEX.exec(scanSlice);
+        while (relMatch !== null) {
+          const rawMatch = relMatch[0];
+          const relPath = relMatch[1];
+          if (relPath && !relPath.includes("/../") && !relPath.startsWith("../")) {
+            let resolved: string | null = null;
+            if (relPath.startsWith("~/")) {
+              if (homeDir) resolved = `${homeDir}/${relPath.slice(2)}`;
+            } else if (relPath.startsWith("./")) {
+              resolved = cwd === "/" ? `/${relPath.slice(2)}` : `${cwd}/${relPath.slice(2)}`;
+            } else {
+              resolved = cwd === "/" ? `/${relPath}` : `${cwd}/${relPath}`;
+            }
+            if (resolved) {
+              pushPathMatch(
+                resolved,
+                scanStart + relMatch.index,
+                scanStart + relMatch.index + rawMatch.length - 1,
+                relMatch[2],
+                relMatch[3],
+                relMatch[4],
+                relMatch[5],
+              );
+            }
+          }
+          relMatch = RELATIVE_FILE_PATH_REGEX.exec(scanSlice);
+        }
+      }
     }
   }
 
@@ -490,8 +646,183 @@ export const isSafeTerminalLinkUrl = (url: string): boolean => {
   return true;
 };
 
+export interface ParsedFileTerminalLink {
+  url: string;
+  path: string;
+  startLine?: number;
+  endLine?: number;
+  column?: number;
+}
+
+const FILE_HASH_LINE_RE = /^#L?(\d+)(?:-L?(\d+))?$/i;
+const FILE_PATH_LINE_RANGE_RE = /^(.*):(\d+)-(\d+)$/;
+const FILE_PATH_LINE_COL_RE = /^(.*):(\d+):(\d+)$/;
+const FILE_PATH_LINE_RE = /^(.*):(\d+)$/;
+
+const parsePositiveInt = (raw: string | undefined): number | undefined => {
+  if (!raw) return undefined;
+  const value = Number.parseInt(raw, 10);
+  return Number.isSafeInteger(value) && value >= 1 ? value : undefined;
+};
+
+export const parseFileTerminalLinkUrl = (url: string): ParsedFileTerminalLink | null => {
+  const trimmed = url.trim();
+  if (!/^file:\/\//i.test(trimmed)) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "file:") return null;
+  const host = parsed.hostname.toLowerCase();
+  if (host !== "" && host !== "localhost") return null;
+
+  let decodedPath: string;
+  try {
+    decodedPath = decodeURIComponent(parsed.pathname);
+  } catch {
+    return null;
+  }
+  if (!decodedPath.startsWith("/") || decodedPath.includes("\0")) return null;
+
+  let startLine: number | undefined;
+  let endLine: number | undefined;
+  let column: number | undefined;
+
+  if (parsed.hash) {
+    const hashMatch = FILE_HASH_LINE_RE.exec(parsed.hash);
+    if (hashMatch) {
+      startLine = parsePositiveInt(hashMatch[1]);
+      endLine = parsePositiveInt(hashMatch[2]);
+      if (startLine !== undefined && endLine !== undefined && endLine < startLine) {
+        [startLine, endLine] = [endLine, startLine];
+      }
+    }
+  }
+
+  if (startLine === undefined) {
+    const lineRangeMatch = FILE_PATH_LINE_RANGE_RE.exec(decodedPath);
+    const lineColMatch = !lineRangeMatch ? FILE_PATH_LINE_COL_RE.exec(decodedPath) : null;
+    if (lineRangeMatch && lineRangeMatch[1] && lineRangeMatch[1].startsWith("/")) {
+      const parsedStart = parsePositiveInt(lineRangeMatch[2]);
+      const parsedEnd = parsePositiveInt(lineRangeMatch[3]);
+      if (parsedStart !== undefined && parsedEnd !== undefined) {
+        decodedPath = lineRangeMatch[1];
+        startLine = Math.min(parsedStart, parsedEnd);
+        endLine = Math.max(parsedStart, parsedEnd);
+      }
+    } else if (lineColMatch && lineColMatch[1] && lineColMatch[1].startsWith("/")) {
+      const parsedLine = parsePositiveInt(lineColMatch[2]);
+      const parsedCol = parsePositiveInt(lineColMatch[3]);
+      if (parsedLine !== undefined && parsedCol !== undefined) {
+        decodedPath = lineColMatch[1];
+        startLine = parsedLine;
+        column = parsedCol;
+      }
+    } else {
+      const lineMatch = FILE_PATH_LINE_RE.exec(decodedPath);
+      if (lineMatch && lineMatch[1] && lineMatch[1].startsWith("/")) {
+        const parsedLine = parsePositiveInt(lineMatch[2]);
+        if (parsedLine !== undefined) {
+          decodedPath = lineMatch[1];
+          startLine = parsedLine;
+        }
+      }
+    }
+  }
+
+  if (decodedPath.length < 2) return null;
+  return {
+    url: trimmed,
+    path: decodedPath,
+    ...(startLine !== undefined ? { startLine } : {}),
+    ...(endLine !== undefined ? { endLine } : {}),
+    ...(column !== undefined ? { column } : {}),
+  };
+};
+
+export const isSidePanelFileLinkUrl = (url: string): boolean =>
+  parseFileTerminalLinkUrl(url) !== null;
+
+const normalizeHostname = (hostname: string): string =>
+  hostname.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+
+const parseIpv4Octets = (host: string): [number, number, number, number] | null => {
+  const parts = host.split(".");
+  if (parts.length !== 4) return null;
+  const nums: number[] = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const value = Number.parseInt(part, 10);
+    if (value < 0 || value > 255) return null;
+    nums.push(value);
+  }
+  return [nums[0]!, nums[1]!, nums[2]!, nums[3]!];
+};
+
+const isLocalOrTailnetHostname = (hostname: string, currentHostname?: string): boolean => {
+  const host = normalizeHostname(hostname);
+  if (!host) return false;
+  if (currentHostname && host === normalizeHostname(currentHostname)) return true;
+
+  if (host === "localhost" || host.endsWith(".localhost") || host === "::1" || host === "0.0.0.0") {
+    return true;
+  }
+
+  if (
+    host.endsWith(".ts.net") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host.endsWith(".lan") ||
+    host.endsWith(".home.arpa")
+  ) {
+    return true;
+  }
+
+  const ipv4 = parseIpv4Octets(host);
+  if (ipv4) {
+    const [a, b] = ipv4;
+    if (a === 127) return true; // Loopback
+    if (a === 10) return true; // RFC 1918
+    if (a === 172 && b >= 16 && b <= 31) return true; // RFC 1918
+    if (a === 192 && b === 168) return true; // RFC 1918
+    if (a === 100 && b >= 64 && b <= 127) return true; // Tailscale / CGNAT 100.64.0.0/10
+    if (a === 169 && b === 254) return true; // Link-local
+    return false;
+  }
+
+  // IPv6 ULA (fc00::/7, including Tailscale fd7a:115c:a1e0::/48) and link-local (fe80::/10)
+  if (host.includes(":")) {
+    return /^f[cd][0-9a-f]{2}:/.test(host) || /^fe[89ab][0-9a-f]:/.test(host);
+  }
+
+  // Unqualified single-label hostname (e.g. http://haswell:7447 or MagicDNS short name)
+  if (!host.includes(".")) return true;
+
+  return false;
+};
+
 export const isWebTerminalLinkUrl = (url: string): boolean =>
   /^https?:\/\//i.test(url.trim());
+
+export const isSidePanelWebLinkUrl = (url: string, currentHostname?: string): boolean => {
+  const trimmed = url.trim();
+  if (!isWebTerminalLinkUrl(trimmed)) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  return isLocalOrTailnetHostname(parsed.hostname, currentHostname);
+};
+
+export const isSidePanelLinkUrl = (url: string, currentHostname?: string): boolean =>
+  isSidePanelFileLinkUrl(url) || isSidePanelWebLinkUrl(url, currentHostname);
+
+export const isClickableTerminalLinkUrl = (url: string): boolean =>
+  isSafeTerminalLinkUrl(url) || isSidePanelFileLinkUrl(url);
 
 const EXTERNAL_PROTOCOL_IFRAME_CLEANUP_MS = 1_500;
 
@@ -562,6 +893,7 @@ export const findTerminalLinkAtCell = (
   term: TerminalWithLinkSurface,
   col: number,
   bufferRow: number,
+  options?: TerminalLinkLookupOptions,
 ): string | null => {
   const buffer = term.buffer?.active;
   if (!buffer || col < 0 || bufferRow < 0 || bufferRow >= buffer.length) return null;
@@ -577,18 +909,19 @@ export const findTerminalLinkAtCell = (
       screenRow < 0
         ? term.wasmTerm.getScrollbackHyperlinkUri?.(bufferRow, col)
         : term.wasmTerm.getHyperlinkUri?.(screenRow, col);
-    if (uri && isSafeTerminalLinkUrl(uri)) return uri.trim();
+    if (uri && isClickableTerminalLinkUrl(uri)) return uri.trim();
   }
 
-  const matches = findTerminalUrlLinks(buffer, bufferRow);
+  const matches = findTerminalUrlLinks(buffer, bufferRow, options);
   const hit = matches.find((match) => isPositionInsideRange(col, bufferRow, match.range));
-  return hit && isSafeTerminalLinkUrl(hit.text) ? hit.text : null;
+  return hit && isClickableTerminalLinkUrl(hit.text) ? hit.text : null;
 };
 
 export const findTerminalLinkAtClientPoint = (
   term: TerminalWithLinkSurface,
   clientX: number,
   clientY: number,
+  options?: TerminalLinkLookupOptions,
 ): string | null => {
   const canvas = term.canvas;
   const renderer = term.renderer;
@@ -619,7 +952,7 @@ export const findTerminalLinkAtClientPoint = (
   const rawViewportY = typeof term.getViewportY === "function" ? term.getViewportY() : (term.viewportY ?? 0);
   const viewportY = scrollbackLen > 0 ? Math.max(0, Math.floor(rawViewportY)) : 0;
   const bufferRow = scrollbackLen + viewportRow - viewportY;
-  return findTerminalLinkAtCell(term, col, bufferRow);
+  return findTerminalLinkAtCell(term, col, bufferRow, options);
 };
 
 export const isTouchLinkTapMatch = (
@@ -639,6 +972,7 @@ export const createWrappedUrlLinkProvider = (
   openUrl: (url: string) => void = (url) => {
     openTerminalLinkUrl(url);
   },
+  options?: TerminalLinkLookupOptions,
 ): ILinkProvider => ({
   provideLinks(y: number, callback: (links: ILink[] | undefined) => void) {
     const buffer = term.buffer?.active;
@@ -646,7 +980,7 @@ export const createWrappedUrlLinkProvider = (
       callback(undefined);
       return;
     }
-    const matches = findTerminalUrlLinks(buffer, y);
+    const matches = findTerminalUrlLinks(buffer, y, options);
     if (matches.length === 0) {
       callback(undefined);
       return;
@@ -693,10 +1027,14 @@ export const invalidateTerminalLinkCache = (term: Terminal): void => {
   internalTerm.linkDetector?.invalidateCache?.();
 };
 
-export const installWrappedUrlLinkProvider = (term: Terminal): void => {
+export const installWrappedUrlLinkProvider = (
+  term: Terminal,
+  openUrl?: (url: string) => void,
+  options?: TerminalLinkLookupOptions,
+): void => {
   const internalTerm = term as unknown as TerminalWithLinkDetector;
   guardAlternateScreenScrollback(internalTerm);
-  const provider = createWrappedUrlLinkProvider(internalTerm);
+  const provider = createWrappedUrlLinkProvider(internalTerm, openUrl, options);
   const detector = internalTerm.linkDetector;
   if (detector && Array.isArray(detector.providers)) {
     const builtInIndex = detector.providers.findIndex(isBuiltInUrlRegexProvider);

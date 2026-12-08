@@ -70,6 +70,7 @@ export const modalSettingsUpdate = (settings: WmuxSettings): ModalSettingsUpdate
   tuiFrameRate: settings.tuiFrameRate,
   terminalScrollMode: settings.terminalScrollMode,
   groupSidebarSessionsByHost: settings.groupSidebarSessionsByHost,
+  singleClickInternalLinks: settings.singleClickInternalLinks,
   machineAliases: settings.machineAliases,
 });
 
@@ -112,6 +113,28 @@ export interface KittyGraphicsSourceRequest {
   size?: number;
   offset?: number;
 }
+
+export type FilePreviewPayload =
+  | {
+      kind: "text" | "markdown" | "html";
+      path: string;
+      realPath: string;
+      name: string;
+      ext: string;
+      bytes: number;
+      lineCount: number;
+      truncated: boolean;
+      content: string;
+    }
+  | {
+      kind: "image" | "pdf" | "binary";
+      path: string;
+      realPath: string;
+      name: string;
+      ext: string;
+      bytes: number;
+      mimeType: string;
+    };
 
 const responseError = async (response: Response): Promise<Error> => {
   try {
@@ -290,6 +313,7 @@ export const api = {
         tuiFrameRate: settings.tuiFrameRate,
         terminalScrollMode: settings.terminalScrollMode,
         groupSidebarSessionsByHost: settings.groupSidebarSessionsByHost,
+        singleClickInternalLinks: settings.singleClickInternalLinks,
         machineAliases: settings.machineAliases,
       }),
     }),
@@ -474,4 +498,22 @@ export const api = {
     json<BootstrapPayload>(`/api/workspaces/${workspaceId}/notifications/read`, { method: "POST" }),
   markPaneNotificationsRead: (paneId: string) =>
     json<BootstrapPayload>(`/api/panes/${encodeURIComponent(paneId)}/notifications/read`, { method: "POST" }),
+  previewFile: async (filePath: string): Promise<FilePreviewPayload> => {
+    const response = await fetch(`/api/file-preview?path=${encodeURIComponent(filePath)}`, {
+      credentials: "same-origin",
+      headers: authHeaders(),
+    });
+    if (response.status === 401) throw new UnauthorizedError();
+    if (!response.ok) throw await responseError(response);
+    return response.json() as Promise<FilePreviewPayload>;
+  },
+  fetchPreviewFileBlob: async (filePath: string): Promise<Blob> => {
+    const response = await fetch(`/api/file-preview/raw?path=${encodeURIComponent(filePath)}`, {
+      credentials: "same-origin",
+      headers: authHeaders(),
+    });
+    if (response.status === 401) throw new UnauthorizedError();
+    if (!response.ok) throw await responseError(response);
+    return response.blob();
+  },
 };
