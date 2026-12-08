@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  effectiveTerminalScrollbackLength,
   findTerminalLinkAtCell,
   findTerminalLinkAtClientPoint,
   findTerminalUrlLinks,
+  guardAlternateScreenScrollback,
   installWrappedUrlLinkProvider,
   isSafeTerminalLinkUrl,
   isTouchLinkTapMatch,
@@ -11,6 +13,7 @@ import {
   type TerminalLinkBuffer,
   type TerminalLinkCell,
   type TerminalLinkLine,
+  type TerminalWithLinkSurface,
 } from "../src/client/src/terminal-links.js";
 
 interface FakeLineSpec {
@@ -415,4 +418,71 @@ test("isTouchLinkTapMatch enforces time and proximity bounds", () => {
   assert.equal(isTouchLinkTapMatch(pending, 140, 200, 1_100), false);
   assert.equal(isTouchLinkTapMatch(pending, 105, 205, 2_000), false);
   assert.equal(isTouchLinkTapMatch(null, 105, 205, 1_100), false);
+});
+
+test("ignores bogus non-zero wasm scrollback while alternate screen is active", () => {
+  const base = makeBuffer([
+    { text: "header", cols: 60 },
+    { text: "  https://example.com/alt-screen-link", cols: 60 },
+    { text: "  click-osc8", cols: 60 },
+    { text: "footer", cols: 60 },
+  ], 60);
+  const altBuffer: TerminalLinkBuffer = {
+    type: "alternate",
+    length: base.length,
+    getLine: (y: number) => {
+      const line = base.getLine(y);
+      if (!line) return undefined;
+      return {
+        length: line.length,
+        getCell: (x: number) => {
+          const cell = line.getCell(x);
+          if (!cell) return undefined;
+          return {
+            getCodepoint: () => cell.getCodepoint(),
+            getHyperlinkId: () => (y === 2 && x >= 2 && x < 12 ? 1 : 0),
+          };
+        },
+      };
+    },
+  };
+
+  let altScreen = true;
+  let rawScrollback = 12;
+  const term: TerminalWithLinkSurface = {
+    buffer: { active: altBuffer },
+    canvas: {
+      getBoundingClientRect: () => ({ left: 100, top: 50, right: 700, bottom: 130, width: 600, height: 80 }),
+    } as Pick<HTMLCanvasElement, "getBoundingClientRect">,
+    renderer: { charWidth: 10, charHeight: 20 },
+    wasmTerm: {
+      isAlternateScreen: () => altScreen,
+      getScrollbackLength: () => rawScrollback,
+      getHyperlinkUri: (row: number, col: number) =>
+        row === 2 && col >= 2 && col < 12 ? "https://osc8.example.com/alt" : undefined,
+    },
+    getViewportY: () => 0,
+    cols: 60,
+    rows: 4,
+  };
+
+  assert.equal(effectiveTerminalScrollbackLength(term), 0);
+  assert.equal(
+    findTerminalLinkAtClientPoint(term, 100 + 10 * 10 + 2, 50 + 1 * 20 + 5),
+    "https://example.com/alt-screen-link",
+  );
+  assert.equal(
+    findTerminalLinkAtClientPoint(term, 100 + 5 * 10 + 2, 50 + 2 * 20 + 5),
+    "https://osc8.example.com/alt",
+  );
+
+  // guardAlternateScreenScrollback wraps wasmTerm.getScrollbackLength idempotently
+  // so ghostty-web internals also see 0 in alternate screen and real scrollback in normal screen.
+  guardAlternateScreenScrollback(term);
+  guardAlternateScreenScrollback(term);
+  assert.equal(term.wasmTerm?.getScrollbackLength?.(), 0);
+
+  altScreen = false;
+  rawScrollback = 42;
+  assert.equal(term.wasmTerm?.getScrollbackLength?.(), 42);
 });

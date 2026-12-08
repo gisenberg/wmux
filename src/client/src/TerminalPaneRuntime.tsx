@@ -14,6 +14,7 @@ import { configureTerminalInput } from "./terminal-input";
 import {
   findTerminalLinkAtClientPoint,
   installWrappedUrlLinkProvider,
+  invalidateTerminalLinkCache,
   isTouchLinkTapMatch,
   openTerminalLinkUrl,
   type PendingTouchLinkTap,
@@ -87,6 +88,7 @@ import {
   terminalOutputDelay,
   stripWmuxControlSequences,
   terminalSelectionManager,
+  finishStaleTerminalScrollbarDrag,
   readTerminalSelectionPosition,
   restoreTerminalSelection,
   shellCursorPlacementSequence,
@@ -309,6 +311,7 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
     let mouseHostShieldDownListener: ((event: MouseEvent) => void) | undefined;
     let mouseHostShieldMoveListener: ((event: MouseEvent) => void) | undefined;
     let mouseGestureEndListener: (() => void) | undefined;
+    let mouseGestureDragStartListener: (() => void) | undefined;
     let contextMenuListener: ((event: MouseEvent) => void) | undefined;
     let copyListener: ((event: ClipboardEvent) => void) | undefined;
     let latencyKeyDownListener: ((event: KeyboardEvent) => void) | undefined;
@@ -1125,6 +1128,7 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
             resetPendingOutput();
             osc52Controller.clearPending();
             term.clear();
+            invalidateTerminalLinkCache(term);
             setGraphicsDiagnostic(null);
             if (message.replay) startReplayDrain(term, message.replay);
             else if (shouldWaitForDurableRefresh(message)) durableRefreshRevealGate?.begin();
@@ -1400,7 +1404,10 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
         settlePredictions(term);
         if (rectangularSelection?.overlay) setRectangleVersion((version) => version + 1);
       });
-      bufferDisposable = term.buffer.onBufferChange(() => rectangularSelection?.clear());
+      bufferDisposable = term.buffer.onBufferChange(() => {
+        rectangularSelection?.clear();
+        invalidateTerminalLinkCache(term);
+      });
 
       mouseDownListener = (event) => {
         if (isTouchLinkTapMatch(pendingTouchLinkTap, event.clientX, event.clientY)) return;
@@ -1417,6 +1424,18 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
         pendingCursorPlacement = { sequence, x: event.clientX, y: event.clientY };
       };
       term.element?.addEventListener("mousedown", mouseDownListener, { capture: true });
+      const resetStaleMouseGestures = (event?: MouseEvent) => {
+        const hadBrowserGesture = browserPrimaryMouseGesture;
+        browserPrimaryMouseGesture = false;
+        pendingCursorPlacement = null;
+        const selectionManager = terminalSelectionManager(term);
+        if ((hadBrowserGesture || selectionManager?.isSelecting?.()) && selectionManager?.finishMouseSelection) {
+          selectionManager.finishMouseSelection(
+            event ?? new MouseEvent("mouseup", { button: 0 }),
+          );
+        }
+        finishStaleTerminalScrollbarDrag(term);
+      };
       mouseShieldDownListener = (event) => {
         if (event.button !== 0 || event.ctrlKey || event.metaKey || event.altKey) return;
         browserPrimaryMouseGesture = true;
@@ -1426,7 +1445,12 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
         event.stopPropagation();
       };
       mouseShieldMoveListener = (event) => {
-        if (browserPrimaryMouseGesture) event.stopPropagation();
+        if (!browserPrimaryMouseGesture) return;
+        if (typeof event.buttons === "number" && (event.buttons & 1) === 0) {
+          resetStaleMouseGestures(event);
+          return;
+        }
+        event.stopPropagation();
       };
       terminalCanvas = term.renderer?.getCanvas();
       terminalCanvas?.addEventListener("mousedown", mouseShieldDownListener);
@@ -1444,6 +1468,10 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
         event.stopImmediatePropagation();
       };
       mouseHostShieldMoveListener = (event) => {
+        if (typeof event.buttons === "number" && (event.buttons & 1) === 0) {
+          resetStaleMouseGestures(event);
+          return;
+        }
         if (!browserPrimaryMouseGesture || event.target === terminalCanvas) return;
         event.preventDefault();
         event.stopImmediatePropagation();
@@ -1500,9 +1528,15 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
       term.element?.addEventListener("mouseup", mouseUpListener, { capture: true });
       mouseGestureEndListener = () => {
         browserPrimaryMouseGesture = false;
+        pendingCursorPlacement = null;
+      };
+      mouseGestureDragStartListener = () => {
+        resetStaleMouseGestures();
       };
       document.addEventListener("mouseup", mouseGestureEndListener);
+      document.addEventListener("dragstart", mouseGestureDragStartListener);
       contextMenuListener = () => {
+        resetStaleMouseGestures();
         const selection = rectangularSelection?.text || term.getSelection() || contextMenuSelection;
         contextMenuSelection = "";
         if (!selection) {
@@ -1598,11 +1632,17 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
       term.element?.addEventListener("keydown", pasteKeyListener, { capture: true });
       term.element?.addEventListener("paste", pasteListener, { capture: true });
       windowFocusListener = announceResizeStateSoon;
-      windowBlurListener = announceResizeState;
+      windowBlurListener = () => {
+        resetStaleMouseGestures();
+        announceResizeState();
+      };
       pageShowListener = announceResizeStateSoon;
       visibilityChangeListener = () => {
         if (document.visibilityState === "visible") announceResizeStateSoon();
-        else announceResizeState();
+        else {
+          resetStaleMouseGestures();
+          announceResizeState();
+        }
       };
       window.addEventListener("focus", windowFocusListener);
       window.addEventListener("blur", windowBlurListener);
@@ -1781,6 +1821,7 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
       term.element?.addEventListener("keydown", latencyKeyDownListener, { capture: true });
       term.onResize(() => {
         rectangularSelection?.clear();
+        invalidateTerminalLinkCache(term);
         disarmPrediction();
         refreshMetrics(term);
       });
@@ -1829,6 +1870,7 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
       if (mouseHostShieldDownListener) terminalRef.current?.element?.removeEventListener("mousedown", mouseHostShieldDownListener, { capture: true });
       if (mouseHostShieldMoveListener) terminalRef.current?.element?.removeEventListener("mousemove", mouseHostShieldMoveListener, { capture: true });
       if (mouseGestureEndListener) document.removeEventListener("mouseup", mouseGestureEndListener);
+      if (mouseGestureDragStartListener) document.removeEventListener("dragstart", mouseGestureDragStartListener);
       if (contextMenuListener) terminalRef.current?.element?.removeEventListener("contextmenu", contextMenuListener, { capture: true });
       if (copyListener) terminalRef.current?.element?.removeEventListener("copy", copyListener, { capture: true });
       if (latencyKeyDownListener) terminalRef.current?.element?.removeEventListener("keydown", latencyKeyDownListener, { capture: true });
