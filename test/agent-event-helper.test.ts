@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -1558,7 +1558,144 @@ test("Antigravity (agy) observer reconciles Stop(fullyIdle=false) once swarm wor
   } finally {
     // Clean observer state so background observer exits promptly.
     for (const file of fs.readdirSync(observerDir)) {
-      if (file.endsWith(".json")) fs.rmSync(path.join(observerDir, file), { force: true });
+      if (file.endsWith(".json") || file.endsWith(".idle")) fs.rmSync(path.join(observerDir, file), { force: true });
+    }
+    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Antigravity (agy) observer keeps pane running while a child PTY task is alive even if DB is stomped to IDLE", {
+  skip: process.platform !== "linux" || !fs.existsSync("/proc"),
+}, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wmux-agy-child-pty-"));
+  const appDataDir = path.join(dir, "antigravity-cli");
+  const observerDir = path.join(dir, "observer-runtime");
+  fs.mkdirSync(observerDir, { recursive: true, mode: 0o700 });
+  const rootId = "conv-pty-parent";
+  const rootTranscript = path.join(appDataDir, "brain", rootId, ".system_generated", "logs", "transcript.jsonl");
+  fs.mkdirSync(path.dirname(rootTranscript), { recursive: true });
+  fs.writeFileSync(
+    rootTranscript,
+    [
+      JSON.stringify({ step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", content: "Capture screenshots" }),
+      JSON.stringify({ step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", content: "Capturing screenshots in background." }),
+    ].join("\n") + "\n",
+  );
+
+  const dbPath = path.join(appDataDir, "conversation_summaries.db");
+  execFileSync("python3", [
+    "-c",
+    [
+      "import sqlite3, sys",
+      "con = sqlite3.connect(sys.argv[1])",
+      "con.execute('CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, parent_conversation_id text NOT NULL DEFAULT \"\", nesting_depth integer NOT NULL DEFAULT 0, status text NOT NULL DEFAULT \"\", not_fully_idle numeric NOT NULL DEFAULT 0, killed numeric NOT NULL DEFAULT 0)')",
+      // Already stomped to IDLE / not_fully_idle=0 by a concurrent agy startup.
+      "con.execute('INSERT INTO conversation_summaries VALUES (?, \"\", 0, \"CASCADE_RUN_STATUS_IDLE\", 0, 0)', (sys.argv[2],))",
+      "con.commit()",
+      "con.close()",
+    ].join("\n"),
+    dbPath,
+    rootId,
+  ]);
+
+  // Spawn a fake parent process that owns a child attached to a dedicated PTY, matching agy -> run_command.
+  const readyFile = path.join(dir, "pty-ready");
+  const stopFile = path.join(dir, "pty-stop");
+  const fakeParent = spawn("python3", [
+    "-c",
+    [
+      "import fcntl, os, pty, signal, sys, termios, time",
+      "ready_file, stop_file = sys.argv[1], sys.argv[2]",
+      "master, slave = pty.openpty()",
+      "child_pid = os.fork()",
+      "if child_pid == 0:",
+      "    os.close(master)",
+      "    os.setsid()",
+      "    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)",
+      "    while not os.path.exists(stop_file):",
+      "        time.sleep(0.05)",
+      "    os._exit(0)",
+      "os.close(slave)",
+      "open(ready_file, 'w').write(str(child_pid))",
+      "os.waitpid(child_pid, 0)",
+      "os.close(master)",
+      "time.sleep(10)",
+    ].join("\n"),
+    readyFile,
+    stopFile,
+  ], { stdio: "ignore" });
+
+  const captured: Array<Record<string, unknown>> = [];
+  const server = http.createServer((request, response) => {
+    const chunks: Buffer[] = [];
+    request.on("data", (chunk) => chunks.push(chunk));
+    request.on("end", () => {
+      if (request.url === "/api/agent-events") {
+        captured.push(JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>);
+      }
+      response.writeHead(201, { "content-type": "application/json" }).end("{}");
+    });
+  });
+
+  try {
+    const readyDeadline = Date.now() + 3_000;
+    while (!fs.existsSync(readyFile) && Date.now() < readyDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.ok(fs.existsSync(readyFile), "fake parent should spawn child PTY process");
+    assert.ok(fakeParent.pid);
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    assert.ok(address && typeof address === "object");
+
+    const baseEnv = agentEventEnv(dir, {
+      WMUX_WORKSPACE_ID: "ws-agy-pty",
+      WMUX_TAB_ID: "tab-agy-pty",
+      WMUX_PANE_ID: "pane-agy-pty",
+      WMUX_AGY_OBSERVER_RUNTIME_DIR: observerDir,
+      WMUX_AGY_OBSERVER_FAST_INTERVAL_MS: "40",
+      WMUX_AGY_OBSERVER_INTERVAL_MS: "80",
+      WMUX_AGY_IDLE_SETTLE_MS: "120",
+      WMUX_AGY_OBSERVER_LIFETIME_MS: "6000",
+      WMUX_AGY_OBSERVER_WATCH_PID: String(fakeParent.pid),
+      ANTIGRAVITY_APP_DATA_DIR: appDataDir,
+    });
+
+    await runAgentEvent(
+      ["--url", `http://127.0.0.1:${address.port}`, "--agent", "agy", "--agy-hook"],
+      {
+        ...baseEnv,
+        HOOK_INPUT: JSON.stringify({
+          hookEventName: "Stop",
+          terminationReason: "NO_TOOL_CALL",
+          fullyIdle: false,
+          conversationId: rootId,
+          transcriptPath: rootTranscript,
+        }),
+      },
+    );
+    assert.equal(captured.length, 1);
+    assert.equal(captured[0]!.status, "running");
+
+    // Even though DB is stomped to IDLE / not_fully_idle=0, the live child PTY task keeps the pane running.
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    assert.equal(captured.length, 1, "must stay running while child PTY task is alive");
+
+    // Once the child PTY task exits, observer reconciles to completed.
+    fs.writeFileSync(stopFile, "1");
+    const doneDeadline = Date.now() + 3_000;
+    while (captured.length < 2 && Date.now() < doneDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    }
+    assert.equal(captured.length, 2, "observer should emit completed once child PTY task exits");
+    assert.equal(captured[1]!.status, "completed");
+  } finally {
+    fs.writeFileSync(stopFile, "1");
+    fakeParent.kill("SIGKILL");
+    for (const file of fs.readdirSync(observerDir)) {
+      if (file.endsWith(".json") || file.endsWith(".idle")) fs.rmSync(path.join(observerDir, file), { force: true });
     }
     await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
     fs.rmSync(dir, { recursive: true, force: true });
