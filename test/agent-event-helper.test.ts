@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -1343,6 +1343,360 @@ test("Antigravity (agy) hook filters subagents via conversation_summaries.db and
       ],
     );
   } finally {
+    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Antigravity (agy) observer reconciles Stop(fullyIdle=false) once swarm workers become idle and filters brand-new swarm workers", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wmux-agy-swarm-idle-"));
+  const appDataDir = path.join(dir, "antigravity-cli");
+  const observerDir = path.join(dir, "observer-runtime");
+  fs.mkdirSync(observerDir, { recursive: true, mode: 0o700 });
+  const rootId = "conv-swarm-coordinator";
+  const workerId = "conv-swarm-monitor";
+  const killedWorkerId = "conv-swarm-killed-worker";
+  const staleDbWorkerId = "conv-swarm-worker-stale";
+  const rootTranscript = path.join(appDataDir, "brain", rootId, ".system_generated", "logs", "transcript.jsonl");
+  const staleWorkerTranscript = path.join(
+    appDataDir,
+    "brain",
+    staleDbWorkerId,
+    ".system_generated",
+    "logs",
+    "transcript.jsonl",
+  );
+  fs.mkdirSync(path.dirname(rootTranscript), { recursive: true });
+  fs.mkdirSync(path.dirname(staleWorkerTranscript), { recursive: true });
+
+  fs.writeFileSync(
+    rootTranscript,
+    [
+      JSON.stringify({ step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", content: "/swarm polish holes 1-6" }),
+      JSON.stringify({ step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", content: "Holes 1-6 have been updated." }),
+    ].join("\n") + "\n",
+  );
+  fs.writeFileSync(
+    staleWorkerTranscript,
+    [
+      JSON.stringify({
+        step_index: 0,
+        source: "SYSTEM",
+        type: "SYSTEM_MESSAGE",
+        content: "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-03T05:27:57Z sender=system priority=MESSAGE_PRIORITY_HIGH content=[swarm] new board message #1\n</SYSTEM_MESSAGE>",
+      }),
+    ].join("\n") + "\n",
+  );
+
+  const dbPath = path.join(appDataDir, "conversation_summaries.db");
+  const runSql = (sql: string, params: Array<string | number> = []) => {
+    execFileSync("python3", [
+      "-c",
+      "import json, sqlite3, sys\ncon = sqlite3.connect(sys.argv[1])\ncon.execute(sys.argv[2], json.loads(sys.argv[3]))\ncon.commit()\ncon.close()",
+      dbPath,
+      sql,
+      JSON.stringify(params),
+    ]);
+  };
+  runSql(
+    "CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, parent_conversation_id text NOT NULL DEFAULT '', nesting_depth integer NOT NULL DEFAULT 0, status text NOT NULL DEFAULT '', not_fully_idle numeric NOT NULL DEFAULT 0, killed numeric NOT NULL DEFAULT 0)",
+  );
+  runSql("INSERT INTO conversation_summaries VALUES (?, '', 0, 'CASCADE_RUN_STATUS_IDLE', 1, 0)", [rootId]);
+  runSql("INSERT INTO conversation_summaries VALUES (?, ?, 1, 'CASCADE_RUN_STATUS_RUNNING', 1, 0)", [workerId, rootId]);
+  // A killed worker with stale not_fully_idle=1 must not keep the swarm running forever.
+  runSql("INSERT INTO conversation_summaries VALUES (?, ?, 1, 'CASCADE_RUN_STATUS_IDLE', 1, 1)", [killedWorkerId, rootId]);
+  // Simulate a brand-new swarm worker whose initial DB row does not yet have parent_conversation_id populated.
+  runSql("INSERT INTO conversation_summaries VALUES (?, '', 0, 'CASCADE_RUN_STATUS_RUNNING', 1, 0)", [staleDbWorkerId]);
+
+  const captured: Array<Record<string, unknown>> = [];
+  const server = http.createServer((request, response) => {
+    const chunks: Buffer[] = [];
+    request.on("data", (chunk) => chunks.push(chunk));
+    request.on("end", () => {
+      if (request.url === "/api/agent-events") {
+        captured.push(JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>);
+      }
+      response.writeHead(201, { "content-type": "application/json" }).end("{}");
+    });
+  });
+
+  try {
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    assert.ok(address && typeof address === "object");
+
+    const baseEnv = agentEventEnv(dir, {
+      WMUX_WORKSPACE_ID: "ws-agy-swarm",
+      WMUX_TAB_ID: "tab-agy-swarm",
+      WMUX_PANE_ID: "pane-agy-swarm",
+      WMUX_AGY_OBSERVER_RUNTIME_DIR: observerDir,
+      WMUX_AGY_OBSERVER_FAST_INTERVAL_MS: "40",
+      WMUX_AGY_OBSERVER_INTERVAL_MS: "80",
+      WMUX_AGY_IDLE_SETTLE_MS: "120",
+      WMUX_AGY_OBSERVER_LIFETIME_MS: "6000",
+      WMUX_AGY_OBSERVER_WATCH_PID: String(process.pid),
+      ANTIGRAVITY_APP_DATA_DIR: appDataDir,
+    });
+
+    const invoke = async (payload: Record<string, unknown>) =>
+      runAgentEvent(
+        ["--url", `http://127.0.0.1:${address.port}`, "--agent", "agy", "--agy-hook"],
+        { ...baseEnv, HOOK_INPUT: JSON.stringify(payload) },
+      );
+
+    // 1. Brand-new swarm worker with stale DB row and omitted transcriptPath is suppressed via default transcript path.
+    const stalePre = await invoke({
+      hookEventName: "PreInvocation",
+      conversationId: staleDbWorkerId,
+    });
+    assert.equal(stalePre.stdout.trim(), "{}");
+    assert.equal(captured.length, 0);
+
+    // 2. Coordinator stops with fullyIdle=false while swarm monitor is still running.
+    await invoke({
+      hookEventName: "Stop",
+      terminationReason: "NO_TOOL_CALL",
+      fullyIdle: false,
+      conversationId: rootId,
+      transcriptPath: rootTranscript,
+    });
+    assert.equal(captured.length, 1);
+    assert.equal(captured[0]!.status, "running");
+    assert.equal(captured[0]!.coalesce, true);
+
+    // While worker is still running, observer must NOT emit completed.
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    assert.equal(captured.length, 1);
+
+    // 2b. Even if parent transiently shows not_fully_idle=0 and worker status is IDLE,
+    // an alive worker with not_fully_idle=1 (e.g. running a background command) must keep the pane running.
+    runSql("UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0 WHERE conversation_id = ?", [rootId]);
+    runSql("UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 1 WHERE conversation_id = ?", [workerId]);
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    assert.equal(captured.length, 1);
+
+    // 3. Swarm monitor parks on swarm_wait -> DB transitions to fully idle without firing another parent Stop hook.
+    runSql("UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0 WHERE conversation_id = ?", [workerId]);
+    runSql("UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0 WHERE conversation_id = ?", [rootId]);
+
+    const waitForCount = async (expected: number, message: string) => {
+      const waitDeadline = Date.now() + 3_000;
+      while (captured.length < expected && Date.now() < waitDeadline) {
+        await new Promise((resolve) => setTimeout(resolve, 40));
+      }
+      assert.equal(captured.length, expected, message);
+    };
+
+    await waitForCount(2, "observer should emit completed once coordinator + alive workers become fully idle");
+    assert.equal(captured[1]!.status, "completed");
+    assert.equal(captured[1]!.summary, "Holes 1-6 have been updated.");
+    assert.equal(captured[1]!.message, "Holes 1-6 have been updated.");
+
+    // Ensure no duplicate completions fire on subsequent polls.
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    assert.equal(captured.length, 2);
+
+    // 3b. If a swarm worker wakes up later without re-invoking the coordinator, observer restores running,
+    // and reconciles back to completed once the worker finishes and goes idle again.
+    runSql("UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_RUNNING', not_fully_idle = 1 WHERE conversation_id = ?", [workerId]);
+    await waitForCount(3, "observer should re-emit running when a swarm worker resumes");
+    assert.equal(captured[2]!.status, "running");
+    assert.equal(captured[2]!.coalesce, true);
+
+    runSql("UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0 WHERE conversation_id = ?", [workerId]);
+    await waitForCount(4, "observer should emit completed again after resumed worker goes idle");
+    assert.equal(captured[3]!.status, "completed");
+
+    // 4. Coordinator PreInvocation replaces swarm watching with turn-level dropped-Stop recovery:
+    // while DB is RUNNING no observer event fires; if the user presses Esc and agy drops the Stop
+    // hook (DB returns IDLE with no reply after USER_INPUT), observer emits interrupted and disarms.
+    runSql("UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_RUNNING', not_fully_idle = 1 WHERE conversation_id = ?", [rootId]);
+    fs.appendFileSync(
+      rootTranscript,
+      JSON.stringify({ step_index: 2, source: "USER_EXPLICIT", type: "USER_INPUT", content: "wrong window prompt" }) + "\n",
+    );
+    await invoke({
+      hookEventName: "PreInvocation",
+      conversationId: rootId,
+      transcriptPath: rootTranscript,
+    });
+    const afterPreInvocation = captured.length;
+    assert.equal(captured[afterPreInvocation - 1]!.status, "running");
+
+    // While DB stays RUNNING, observer must stay quiet.
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    assert.equal(captured.length, afterPreInvocation);
+
+    // User presses Esc and agy drops Stop: DB transitions to IDLE with not_fully_idle=0.
+    runSql("UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0 WHERE conversation_id = ?", [rootId]);
+    await waitForCount(afterPreInvocation + 1, "observer should emit interrupted when Esc drops Stop after PreInvocation");
+    assert.equal(captured[afterPreInvocation]!.status, "interrupted");
+    assert.equal(captured[afterPreInvocation]!.summary, "agy interrupted");
+    assert.equal(captured[afterPreInvocation]!.message, undefined);
+
+    // 5. Mid-turn continuation (invocationNum > 0) clears turn-mode polling so a concurrent agy
+    // startup stomping conversation_summaries.db to IDLE during a tool loop never emits interrupted.
+    fs.appendFileSync(
+      rootTranscript,
+      JSON.stringify({ step_index: 3, source: "MODEL", type: "PLANNER_RESPONSE", content: "", tool_calls: [{ name: "read_file" }] }) + "\n",
+    );
+    runSql("UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_RUNNING', not_fully_idle = 1 WHERE conversation_id = ?", [rootId]);
+    await invoke({
+      hookEventName: "PreInvocation",
+      invocationNum: 2,
+      conversationId: rootId,
+      transcriptPath: rootTranscript,
+    });
+    const afterContinuation = captured.length;
+    assert.equal(captured[afterContinuation - 1]!.status, "running");
+    assert.equal(captured[afterContinuation - 1]!.coalesce, true);
+
+    // Simulate another agy instance startup stomping conversation_summaries.db to IDLE mid-turn.
+    runSql("UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0 WHERE conversation_id = ?", [rootId]);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal(captured.length, afterContinuation, "must not falsely interrupt mid-turn when another agy stomps DB");
+  } finally {
+    // Clean observer state so background observer exits promptly.
+    for (const file of fs.readdirSync(observerDir)) {
+      if (file.endsWith(".json") || file.endsWith(".idle")) fs.rmSync(path.join(observerDir, file), { force: true });
+    }
+    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Antigravity (agy) observer keeps pane running while a child PTY task is alive even if DB is stomped to IDLE", {
+  skip: process.platform !== "linux" || !fs.existsSync("/proc"),
+}, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wmux-agy-child-pty-"));
+  const appDataDir = path.join(dir, "antigravity-cli");
+  const observerDir = path.join(dir, "observer-runtime");
+  fs.mkdirSync(observerDir, { recursive: true, mode: 0o700 });
+  const rootId = "conv-pty-parent";
+  const rootTranscript = path.join(appDataDir, "brain", rootId, ".system_generated", "logs", "transcript.jsonl");
+  fs.mkdirSync(path.dirname(rootTranscript), { recursive: true });
+  fs.writeFileSync(
+    rootTranscript,
+    [
+      JSON.stringify({ step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", content: "Capture screenshots" }),
+      JSON.stringify({ step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", content: "Capturing screenshots in background." }),
+    ].join("\n") + "\n",
+  );
+
+  const dbPath = path.join(appDataDir, "conversation_summaries.db");
+  execFileSync("python3", [
+    "-c",
+    [
+      "import sqlite3, sys",
+      "con = sqlite3.connect(sys.argv[1])",
+      "con.execute('CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, parent_conversation_id text NOT NULL DEFAULT \"\", nesting_depth integer NOT NULL DEFAULT 0, status text NOT NULL DEFAULT \"\", not_fully_idle numeric NOT NULL DEFAULT 0, killed numeric NOT NULL DEFAULT 0)')",
+      // Already stomped to IDLE / not_fully_idle=0 by a concurrent agy startup.
+      "con.execute('INSERT INTO conversation_summaries VALUES (?, \"\", 0, \"CASCADE_RUN_STATUS_IDLE\", 0, 0)', (sys.argv[2],))",
+      "con.commit()",
+      "con.close()",
+    ].join("\n"),
+    dbPath,
+    rootId,
+  ]);
+
+  // Spawn a fake parent process that owns a child attached to a dedicated PTY, matching agy -> run_command.
+  const readyFile = path.join(dir, "pty-ready");
+  const stopFile = path.join(dir, "pty-stop");
+  const fakeParent = spawn("python3", [
+    "-c",
+    [
+      "import fcntl, os, pty, signal, sys, termios, time",
+      "ready_file, stop_file = sys.argv[1], sys.argv[2]",
+      "master, slave = pty.openpty()",
+      "child_pid = os.fork()",
+      "if child_pid == 0:",
+      "    os.close(master)",
+      "    os.setsid()",
+      "    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)",
+      "    while not os.path.exists(stop_file):",
+      "        time.sleep(0.05)",
+      "    os._exit(0)",
+      "os.close(slave)",
+      "open(ready_file, 'w').write(str(child_pid))",
+      "os.waitpid(child_pid, 0)",
+      "os.close(master)",
+      "time.sleep(10)",
+    ].join("\n"),
+    readyFile,
+    stopFile,
+  ], { stdio: "ignore" });
+
+  const captured: Array<Record<string, unknown>> = [];
+  const server = http.createServer((request, response) => {
+    const chunks: Buffer[] = [];
+    request.on("data", (chunk) => chunks.push(chunk));
+    request.on("end", () => {
+      if (request.url === "/api/agent-events") {
+        captured.push(JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>);
+      }
+      response.writeHead(201, { "content-type": "application/json" }).end("{}");
+    });
+  });
+
+  try {
+    const readyDeadline = Date.now() + 3_000;
+    while (!fs.existsSync(readyFile) && Date.now() < readyDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.ok(fs.existsSync(readyFile), "fake parent should spawn child PTY process");
+    assert.ok(fakeParent.pid);
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    assert.ok(address && typeof address === "object");
+
+    const baseEnv = agentEventEnv(dir, {
+      WMUX_WORKSPACE_ID: "ws-agy-pty",
+      WMUX_TAB_ID: "tab-agy-pty",
+      WMUX_PANE_ID: "pane-agy-pty",
+      WMUX_AGY_OBSERVER_RUNTIME_DIR: observerDir,
+      WMUX_AGY_OBSERVER_FAST_INTERVAL_MS: "40",
+      WMUX_AGY_OBSERVER_INTERVAL_MS: "80",
+      WMUX_AGY_IDLE_SETTLE_MS: "120",
+      WMUX_AGY_OBSERVER_LIFETIME_MS: "6000",
+      WMUX_AGY_OBSERVER_WATCH_PID: String(fakeParent.pid),
+      ANTIGRAVITY_APP_DATA_DIR: appDataDir,
+    });
+
+    await runAgentEvent(
+      ["--url", `http://127.0.0.1:${address.port}`, "--agent", "agy", "--agy-hook"],
+      {
+        ...baseEnv,
+        HOOK_INPUT: JSON.stringify({
+          hookEventName: "Stop",
+          terminationReason: "NO_TOOL_CALL",
+          fullyIdle: false,
+          conversationId: rootId,
+          transcriptPath: rootTranscript,
+        }),
+      },
+    );
+    assert.equal(captured.length, 1);
+    assert.equal(captured[0]!.status, "running");
+
+    // Even though DB is stomped to IDLE / not_fully_idle=0, the live child PTY task keeps the pane running.
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    assert.equal(captured.length, 1, "must stay running while child PTY task is alive");
+
+    // Once the child PTY task exits, observer reconciles to completed.
+    fs.writeFileSync(stopFile, "1");
+    const doneDeadline = Date.now() + 3_000;
+    while (captured.length < 2 && Date.now() < doneDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    }
+    assert.equal(captured.length, 2, "observer should emit completed once child PTY task exits");
+    assert.equal(captured[1]!.status, "completed");
+  } finally {
+    fs.writeFileSync(stopFile, "1");
+    fakeParent.kill("SIGKILL");
+    for (const file of fs.readdirSync(observerDir)) {
+      if (file.endsWith(".json") || file.endsWith(".idle")) fs.rmSync(path.join(observerDir, file), { force: true });
+    }
     await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
     fs.rmSync(dir, { recursive: true, force: true });
   }
