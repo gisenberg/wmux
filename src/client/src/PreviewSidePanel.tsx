@@ -508,7 +508,19 @@ export const PreviewSidePanel = memo(function PreviewSidePanel({
             : File;
 
   return (
-    <aside className="preview-side-panel" aria-label="Side panel preview">
+    <aside
+      className="preview-side-panel"
+      aria-label="Side panel preview"
+      draggable={false}
+      onDragStart={(event) => {
+        if (entry.kind === "web" || entry.kind === "file") {
+          const target = event.target as HTMLElement | null;
+          if (!target?.closest(".preview-code-scroll, .preview-md-scroll")) {
+            event.preventDefault();
+          }
+        }
+      }}
+    >
       <header className="preview-side-panel-header">
         <div className="preview-side-panel-heading">
           <HeaderIcon size={14} className="preview-side-panel-icon" aria-hidden="true" />
@@ -580,12 +592,22 @@ export const PreviewSidePanel = memo(function PreviewSidePanel({
           </button>
         </div>
       </header>
-      <div className="preview-side-panel-body">
+      <div
+        className="preview-side-panel-body"
+        draggable={false}
+        onPointerDown={() => {
+          if (entry.kind === "web") {
+            window.getSelection()?.removeAllRanges();
+          }
+        }}
+      >
         {entry.kind === "web" ? (
           <iframe
             key={`${entry.url}#${entry.reloadNonce}`}
             src={entry.url}
             title={title}
+            draggable={false}
+            onDragStart={(event) => event.preventDefault()}
             className={`preview-side-panel-iframe${draggingResize ? " dragging" : ""}`}
             allow="fullscreen; clipboard-read; clipboard-write"
           />
@@ -664,6 +686,8 @@ export const PreviewSidePanel = memo(function PreviewSidePanel({
             <iframe
               src={blobUrl}
               title={filePayload.name}
+              draggable={false}
+              onDragStart={(event) => event.preventDefault()}
               className={`preview-side-panel-iframe${draggingResize ? " dragging" : ""}`}
             />
           ) : (

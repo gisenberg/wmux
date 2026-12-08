@@ -493,6 +493,7 @@ export function AppShell() {
     if (!workspaceId) return false;
     const parsedFile = parseFileTerminalLinkUrl(url);
     if (parsedFile) {
+      window.getSelection()?.removeAllRanges();
       setPreviewByWorkspaceId((current) => {
         const previous = current[workspaceId];
         const reloadNonce =
@@ -515,6 +516,7 @@ export function AppShell() {
     }
     if (isSidePanelWebLinkUrl(url, window.location.hostname)) {
       const trimmed = url.trim();
+      window.getSelection()?.removeAllRanges();
       setPreviewByWorkspaceId((current) => {
         const previous = current[workspaceId];
         const reloadNonce =
@@ -618,6 +620,16 @@ export function AppShell() {
     setPreviewPanelWidth(width);
   }, []);
 
+  const finishPreviewResize = useCallback(() => {
+    const drag = previewResizeDragRef.current;
+    if (!drag) return;
+    previewResizeDragRef.current = null;
+    setPreviewResizing(false);
+    document.body.classList.remove("preview-panel-resizing");
+    persistPreviewWidth(drag.width);
+    window.requestAnimationFrame(() => window.dispatchEvent(new Event("resize")));
+  }, [persistPreviewWidth]);
+
   const endPreviewResize = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
     const drag = previewResizeDragRef.current;
     if (!drag || drag.pointerId !== event.pointerId) return;
@@ -625,12 +637,20 @@ export function AppShell() {
     if (event.currentTarget.hasPointerCapture(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId);
     }
-    previewResizeDragRef.current = null;
-    setPreviewResizing(false);
-    document.body.classList.remove("preview-panel-resizing");
-    persistPreviewWidth(drag.width);
-    window.requestAnimationFrame(() => window.dispatchEvent(new Event("resize")));
-  }, [persistPreviewWidth]);
+    finishPreviewResize();
+  }, [finishPreviewResize]);
+
+  useEffect(() => {
+    if (!previewResizing) return;
+    window.addEventListener("pointerup", finishPreviewResize);
+    window.addEventListener("pointercancel", finishPreviewResize);
+    window.addEventListener("blur", finishPreviewResize);
+    return () => {
+      window.removeEventListener("pointerup", finishPreviewResize);
+      window.removeEventListener("pointercancel", finishPreviewResize);
+      window.removeEventListener("blur", finishPreviewResize);
+    };
+  }, [finishPreviewResize, previewResizing]);
 
   const onPreviewResizerKeyDown = useCallback((event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
@@ -2531,10 +2551,13 @@ export function AppShell() {
                   aria-valuenow={previewPanelWidth}
                   tabIndex={0}
                   title="Drag to resize side panel (double-click to reset)"
+                  draggable={false}
+                  onDragStart={(event) => event.preventDefault()}
                   onPointerDown={startPreviewResize}
                   onPointerMove={movePreviewResize}
                   onPointerUp={endPreviewResize}
                   onPointerCancel={endPreviewResize}
+                  onLostPointerCapture={endPreviewResize}
                   onKeyDown={onPreviewResizerKeyDown}
                   onDoubleClick={resetPreviewWidth}
                 >

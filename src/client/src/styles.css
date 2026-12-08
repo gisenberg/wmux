@@ -7061,6 +7061,9 @@ button.active-tool {
   color: var(--muted);
   cursor: col-resize;
   touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-user-drag: none;
 }
 
 .preview-panel-resizer:hover,
@@ -7094,6 +7097,9 @@ body.preview-panel-resizing * {
   height: 100%;
   background: var(--panel);
   color: var(--text);
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-user-drag: none;
 }
 
 .preview-side-panel-header {
@@ -7217,6 +7223,9 @@ body.preview-panel-resizing * {
   border: 0;
   background: var(--black);
   display: block;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-user-drag: none;
 }
 
 .preview-side-panel-iframe.dragging {
@@ -7252,6 +7261,8 @@ body.preview-panel-resizing * {
 .preview-binary-path {
   font-size: 11px;
   color: var(--faint);
+  user-select: text;
+  -webkit-user-select: text;
 }
 
 .preview-side-panel-retry {
@@ -7286,6 +7297,8 @@ body.preview-panel-resizing * {
   min-height: 0;
   overflow: auto;
   background: var(--terminal-background, var(--black));
+  user-select: text;
+  -webkit-user-select: text;
 }
 
 .preview-code-lines {
@@ -7338,6 +7351,8 @@ body.preview-panel-resizing * {
   min-height: 0;
   overflow: auto;
   background: var(--panel);
+  user-select: text;
+  -webkit-user-select: text;
 }
 
 .preview-md-body {
