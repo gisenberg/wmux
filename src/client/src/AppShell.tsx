@@ -2516,6 +2516,7 @@ export function AppShell() {
                       inactiveTabStreaming={settings.inactiveTabStreaming}
                       tuiFrameRate={settings.tuiFrameRate}
                       terminalScrollMode={settings.terminalScrollMode}
+                      singleClickInternalLinks={settings.singleClickInternalLinks}
                       keybindings={keybindings}
                       appleKeybindings={appleKeybindings}
                       machines={displayMachines}

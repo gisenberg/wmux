@@ -9,6 +9,7 @@ interface Props {
   inactiveTabStreaming: "suspend" | "live";
   tuiFrameRate: 15 | 30 | 60;
   terminalScrollMode: TerminalScrollMode;
+  singleClickInternalLinks?: boolean;
   keybindings: KeybindingMap;
   appleKeybindings: boolean;
   machines: MachineStatus[];
@@ -39,6 +40,7 @@ export const LayoutView = memo(function LayoutView({
   inactiveTabStreaming,
   tuiFrameRate,
   terminalScrollMode,
+  singleClickInternalLinks = false,
   keybindings,
   appleKeybindings,
   machines,
@@ -129,6 +131,7 @@ export const LayoutView = memo(function LayoutView({
           inactiveTabStreaming={inactiveTabStreaming}
           tuiFrameRate={tuiFrameRate}
           terminalScrollMode={terminalScrollMode}
+          singleClickInternalLinks={singleClickInternalLinks}
           keybindings={keybindings}
           appleKeybindings={appleKeybindings}
           unreadCount={unreadByPaneId.get(pane.id) ?? 0}
@@ -189,6 +192,7 @@ interface LayoutPaneProps {
   inactiveTabStreaming: "suspend" | "live";
   tuiFrameRate: 15 | 30 | 60;
   terminalScrollMode: TerminalScrollMode;
+  singleClickInternalLinks: boolean;
   keybindings: KeybindingMap;
   appleKeybindings: boolean;
   unreadCount: number;
@@ -219,6 +223,7 @@ const LayoutPane = memo(function LayoutPane({
   inactiveTabStreaming,
   tuiFrameRate,
   terminalScrollMode,
+  singleClickInternalLinks,
   keybindings,
   appleKeybindings,
   unreadCount,
@@ -253,6 +258,7 @@ const LayoutPane = memo(function LayoutPane({
       inactiveTabStreaming={inactiveTabStreaming}
       tuiFrameRate={tuiFrameRate}
       terminalScrollMode={terminalScrollMode}
+      singleClickInternalLinks={singleClickInternalLinks}
       keybindings={keybindings}
       appleKeybindings={appleKeybindings}
       unreadCount={unreadCount}

@@ -93,6 +93,7 @@ test("ordinary settings updates never transmit synchronized sidebar state", asyn
     tuiFrameRate: 30 as const,
     terminalScrollMode: "immediate" as const,
     groupSidebarSessionsByHost: false,
+    singleClickInternalLinks: true,
     machineAliases: { local: "Local" },
     collapsedWorkspaceIds: ["newer-collapse"],
     favoriteWorkspaceIds: ["favorite"],

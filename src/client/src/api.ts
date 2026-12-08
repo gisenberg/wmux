@@ -70,6 +70,7 @@ export const modalSettingsUpdate = (settings: WmuxSettings): ModalSettingsUpdate
   tuiFrameRate: settings.tuiFrameRate,
   terminalScrollMode: settings.terminalScrollMode,
   groupSidebarSessionsByHost: settings.groupSidebarSessionsByHost,
+  singleClickInternalLinks: settings.singleClickInternalLinks,
   machineAliases: settings.machineAliases,
 });
 
@@ -312,6 +313,7 @@ export const api = {
         tuiFrameRate: settings.tuiFrameRate,
         terminalScrollMode: settings.terminalScrollMode,
         groupSidebarSessionsByHost: settings.groupSidebarSessionsByHost,
+        singleClickInternalLinks: settings.singleClickInternalLinks,
         machineAliases: settings.machineAliases,
       }),
     }),

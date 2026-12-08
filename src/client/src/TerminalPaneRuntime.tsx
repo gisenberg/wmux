@@ -16,6 +16,7 @@ import {
   installWrappedUrlLinkProvider,
   invalidateTerminalLinkCache,
   isSafeTerminalLinkUrl,
+  isSidePanelLinkUrl,
   isSidePanelWebLinkUrl,
   isTouchLinkTapMatch,
   openTerminalLinkUrl,
@@ -132,6 +133,7 @@ export interface TerminalPaneProps {
   inactiveTabStreaming: "suspend" | "live";
   tuiFrameRate: 15 | 30 | 60;
   terminalScrollMode: TerminalScrollMode;
+  singleClickInternalLinks?: boolean;
   keybindings: KeybindingMap;
   appleKeybindings: boolean;
   unreadCount: number;
@@ -163,6 +165,7 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
   inactiveTabStreaming,
   tuiFrameRate,
   terminalScrollMode,
+  singleClickInternalLinks = false,
   keybindings,
   appleKeybindings,
   unreadCount,
@@ -208,6 +211,7 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
   const shellCursorPlacementRef = useRef(false);
   const onActivateRef = useRef(onActivate);
   const onOpenLinkRef = useRef(onOpenLink);
+  const singleClickInternalLinksRef = useRef(singleClickInternalLinks);
   const paneCwdRef = useRef(pane.cwd);
   const activeRef = useRef(active);
   const focusSignalRef = useRef(focusSignal);
@@ -286,6 +290,10 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
   useEffect(() => {
     onOpenLinkRef.current = onOpenLink;
   }, [onOpenLink]);
+
+  useEffect(() => {
+    singleClickInternalLinksRef.current = singleClickInternalLinks;
+  }, [singleClickInternalLinks]);
 
   useEffect(() => {
     paneCwdRef.current = pane.cwd;
@@ -374,6 +382,8 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
     let rectangularSelection: RectangularSelection | undefined;
     let contextMenuSelection = "";
     let pendingCursorPlacement: { sequence: string; x: number; y: number } | null = null;
+    let primaryPointerDownPoint: { x: number; y: number } | null = null;
+    let pendingPlainSidePanelLink: { url: string; x: number; y: number; at: number } | null = null;
     let browserPrimaryMouseGesture = false;
     let contextCopyBridge: HTMLTextAreaElement | undefined;
     let contextCopyBridgeTimer: number | undefined;
@@ -1304,6 +1314,7 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
               term as unknown as TerminalWithLinkSurface,
               event.clientX,
               event.clientY,
+              { getCwd: () => paneCwdRef.current },
             );
             if (url) {
               pendingTouchLinkTap = { url, x: event.clientX, y: event.clientY, at: Date.now() };
@@ -1353,7 +1364,12 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
           openTerminalLinkUrl(url);
         };
         terminalLinkClickListener = (event) => {
-          if (isInsideLinkBanner(event.target)) return;
+          if (
+            isInsideLinkBanner(event.target) ||
+            (event.target instanceof Element && event.target.closest(".terminal-link-context-menu"))
+          ) {
+            return;
+          }
           if (isTouchLinkTapMatch(pendingTouchLinkTap, event.clientX, event.clientY)) {
             const url = pendingTouchLinkTap!.url;
             pendingTouchLinkTap = null;
@@ -1363,12 +1379,27 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
             return;
           }
           const hasModifier = event.ctrlKey || event.metaKey;
+          const isPlainClick =
+            event.button === 0 && !hasModifier && !event.shiftKey && !event.altKey;
+          if (isPlainClick && singleClickInternalLinksRef.current && pendingPlainSidePanelLink) {
+            const candidate = pendingPlainSidePanelLink;
+            pendingPlainSidePanelLink = null;
+            if (
+              Date.now() - candidate.at <= 500 &&
+              Math.hypot(event.clientX - candidate.x, event.clientY - candidate.y) <= 4 &&
+              !term.getSelection() &&
+              !rectangularSelection?.text
+            ) {
+              event.preventDefault();
+              event.stopPropagation();
+              onOpenLinkRef.current?.(candidate.url);
+              return;
+            }
+          }
           const isCoarsePlainTap =
-            !hasModifier
-            && !event.shiftKey
-            && !event.altKey
-            && Boolean(window.matchMedia?.("(pointer: coarse)")?.matches);
-          if (!hasModifier && !isCoarsePlainTap) return;
+            isPlainClick && Boolean(window.matchMedia?.("(pointer: coarse)")?.matches);
+          const allowPlainDesktopClick = isPlainClick && singleClickInternalLinksRef.current;
+          if (!hasModifier && !isCoarsePlainTap && !allowPlainDesktopClick) return;
           const url = findTerminalLinkAtClientPoint(
             term as unknown as TerminalWithLinkSurface,
             event.clientX,
@@ -1376,6 +1407,23 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
             { getCwd: () => paneCwdRef.current },
           );
           if (!url) return;
+          if (!hasModifier && !isCoarsePlainTap) {
+            const dragged =
+              primaryPointerDownPoint !== null &&
+              Math.hypot(event.clientX - primaryPointerDownPoint.x, event.clientY - primaryPointerDownPoint.y) > 4;
+            if (
+              dragged ||
+              Boolean(term.getSelection()) ||
+              Boolean(rectangularSelection?.text) ||
+              !isSidePanelLinkUrl(url, window.location.hostname)
+            ) {
+              return;
+            }
+            event.preventDefault();
+            event.stopPropagation();
+            onOpenLinkRef.current?.(url);
+            return;
+          }
           event.preventDefault();
           event.stopPropagation();
           if (isCoarsePlainTap) setTappedTerminalLink(url);
@@ -1472,6 +1520,12 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
 
       mouseDownListener = (event) => {
         if (isTouchLinkTapMatch(pendingTouchLinkTap, event.clientX, event.clientY)) return;
+        pendingPlainSidePanelLink = null;
+        if (event.button === 0 && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+          primaryPointerDownPoint = { x: event.clientX, y: event.clientY };
+        } else {
+          primaryPointerDownPoint = null;
+        }
         if (event.button === 0 && !event.altKey && !event.ctrlKey) rectangularSelection?.clear();
         if (event.button === 2 || (event.button === 0 && event.ctrlKey)) {
           contextMenuSelection = term.getSelection();
@@ -1489,6 +1543,8 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
         const hadBrowserGesture = browserPrimaryMouseGesture;
         browserPrimaryMouseGesture = false;
         pendingCursorPlacement = null;
+        primaryPointerDownPoint = null;
+        pendingPlainSidePanelLink = null;
         const selectionManager = terminalSelectionManager(term);
         if ((hadBrowserGesture || selectionManager?.isSelecting?.()) && selectionManager?.finishMouseSelection) {
           selectionManager.finishMouseSelection(
@@ -1567,6 +1623,39 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
         }
         const pending = pendingCursorPlacement;
         pendingCursorPlacement = null;
+        const downPoint = primaryPointerDownPoint;
+        const isUnmodifiedShortClick =
+          event.button === 0 &&
+          !event.ctrlKey &&
+          !event.metaKey &&
+          !event.shiftKey &&
+          !event.altKey &&
+          downPoint !== null &&
+          Math.hypot(event.clientX - downPoint.x, event.clientY - downPoint.y) <= 4 &&
+          !selectionPosition &&
+          !term.getSelection() &&
+          !rectangularSelection?.text;
+        if (isUnmodifiedShortClick && singleClickInternalLinksRef.current) {
+          const clickedLink = findTerminalLinkAtClientPoint(
+            term as unknown as TerminalWithLinkSurface,
+            event.clientX,
+            event.clientY,
+            { getCwd: () => paneCwdRef.current },
+          );
+          if (clickedLink && isSidePanelLinkUrl(clickedLink, window.location.hostname)) {
+            pendingPlainSidePanelLink = {
+              url: clickedLink,
+              x: event.clientX,
+              y: event.clientY,
+              at: Date.now(),
+            };
+            if (browserGesture) {
+              event.preventDefault();
+              event.stopImmediatePropagation();
+            }
+            return;
+          }
+        }
         if (pending && event.button === 0) {
           const dragged = Math.hypot(event.clientX - pending.x, event.clientY - pending.y) > 4;
           if (!dragged && !term.getSelection()) {

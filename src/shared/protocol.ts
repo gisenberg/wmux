@@ -483,6 +483,8 @@ export interface WmuxSettings {
   terminalScrollMode: TerminalScrollMode;
   /** Keep sidebar rows partitioned by their presentation host. */
   groupSidebarSessionsByHost: boolean;
+  /** Open internal side-panel links (local files & local/tailnet web URLs) on plain single-click. */
+  singleClickInternalLinks: boolean;
   machineAliases: Record<string, string>;
   collapsedWorkspaceIds: string[];
   favoriteWorkspaceIds: string[];

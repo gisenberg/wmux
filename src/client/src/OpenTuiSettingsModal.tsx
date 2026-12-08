@@ -64,7 +64,13 @@ interface OpenTuiSettingsModalProps {
 }
 
 type FieldId = "font" | "scrollback" | `alias:${string}`;
-type ChoiceId = "scheme" | "inactive-streaming" | "frame-rate" | "terminal-scroll" | "sidebar-host-grouping";
+type ChoiceId =
+  | "scheme"
+  | "inactive-streaming"
+  | "frame-rate"
+  | "terminal-scroll"
+  | "sidebar-host-grouping"
+  | "single-click-internal-links";
 type FocusId = FieldId | ChoiceId | "manage" | "close" | "audit" | "reset" | "cancel" | "save" | `cleanup:${string}` | `revoke:${string}` | `rotate:${string}`;
 
 interface EditState {
@@ -373,6 +379,11 @@ export function OpenTuiSettingsModal({
     applyNextDraft({ ...current, groupSidebarSessionsByHost: !current.groupSidebarSessionsByHost });
     setFocusId("sidebar-host-grouping");
   };
+  const toggleSingleClickInternalLinks = () => {
+    const current = commitEditing();
+    applyNextDraft({ ...current, singleClickInternalLinks: !current.singleClickInternalLinks });
+    setFocusId("single-click-internal-links");
+  };
   const adjustFrameRate = (direction: -1 | 1) => {
     const current = commitEditing();
     const rates = [15, 30, 60] as const;
@@ -417,6 +428,7 @@ export function OpenTuiSettingsModal({
     if (id === "frame-rate") { adjustFrameRate(1); return; }
     if (id === "terminal-scroll") { adjustTerminalScroll(); return; }
     if (id === "sidebar-host-grouping") { toggleSidebarHostGrouping(); return; }
+    if (id === "single-click-internal-links") { toggleSingleClickInternalLinks(); return; }
     if (id.startsWith("cleanup:")) {
       commitEditing();
       const [backend, name, cleanupKey] = JSON.parse(
@@ -507,23 +519,25 @@ export function OpenTuiSettingsModal({
       moveFocus(-1);
       return;
     }
-    if (event.key === "ArrowLeft" && (focusId === "font" || focusId === "scrollback" || focusId === "scheme" || focusId === "inactive-streaming" || focusId === "frame-rate" || focusId === "terminal-scroll" || focusId === "sidebar-host-grouping")) {
+    if (event.key === "ArrowLeft" && (focusId === "font" || focusId === "scrollback" || focusId === "scheme" || focusId === "inactive-streaming" || focusId === "frame-rate" || focusId === "terminal-scroll" || focusId === "sidebar-host-grouping" || focusId === "single-click-internal-links")) {
       event.preventDefault();
       if (focusId === "scheme") adjustScheme(-1);
       else if (focusId === "inactive-streaming") adjustInactiveStreaming();
       else if (focusId === "frame-rate") adjustFrameRate(-1);
       else if (focusId === "terminal-scroll") adjustTerminalScroll();
       else if (focusId === "sidebar-host-grouping") toggleSidebarHostGrouping();
+      else if (focusId === "single-click-internal-links") toggleSingleClickInternalLinks();
       else adjustNumber(focusId, -1);
       return;
     }
-    if (event.key === "ArrowRight" && (focusId === "font" || focusId === "scrollback" || focusId === "scheme" || focusId === "inactive-streaming" || focusId === "frame-rate" || focusId === "terminal-scroll" || focusId === "sidebar-host-grouping")) {
+    if (event.key === "ArrowRight" && (focusId === "font" || focusId === "scrollback" || focusId === "scheme" || focusId === "inactive-streaming" || focusId === "frame-rate" || focusId === "terminal-scroll" || focusId === "sidebar-host-grouping" || focusId === "single-click-internal-links")) {
       event.preventDefault();
       if (focusId === "scheme") adjustScheme(1);
       else if (focusId === "inactive-streaming") adjustInactiveStreaming();
       else if (focusId === "frame-rate") adjustFrameRate(1);
       else if (focusId === "terminal-scroll") adjustTerminalScroll();
       else if (focusId === "sidebar-host-grouping") toggleSidebarHostGrouping();
+      else if (focusId === "single-click-internal-links") toggleSingleClickInternalLinks();
       else adjustNumber(focusId, 1);
       return;
     }
@@ -557,21 +571,23 @@ export function OpenTuiSettingsModal({
     const hit = hitFromEvent(event.clientX, event.clientY);
     panelRef.current?.focus();
     if (!hit) return;
-    if (hit.action === "increment" && (hit.id === "font" || hit.id === "scrollback" || hit.id === "scheme" || hit.id === "inactive-streaming" || hit.id === "frame-rate" || hit.id === "terminal-scroll" || hit.id === "sidebar-host-grouping")) {
+    if (hit.action === "increment" && (hit.id === "font" || hit.id === "scrollback" || hit.id === "scheme" || hit.id === "inactive-streaming" || hit.id === "frame-rate" || hit.id === "terminal-scroll" || hit.id === "sidebar-host-grouping" || hit.id === "single-click-internal-links")) {
       if (hit.id === "scheme") adjustScheme(1);
       else if (hit.id === "inactive-streaming") adjustInactiveStreaming();
       else if (hit.id === "frame-rate") adjustFrameRate(1);
       else if (hit.id === "terminal-scroll") adjustTerminalScroll();
       else if (hit.id === "sidebar-host-grouping") toggleSidebarHostGrouping();
+      else if (hit.id === "single-click-internal-links") toggleSingleClickInternalLinks();
       else adjustNumber(hit.id, 1);
       return;
     }
-    if (hit.action === "decrement" && (hit.id === "font" || hit.id === "scrollback" || hit.id === "scheme" || hit.id === "inactive-streaming" || hit.id === "frame-rate" || hit.id === "terminal-scroll" || hit.id === "sidebar-host-grouping")) {
+    if (hit.action === "decrement" && (hit.id === "font" || hit.id === "scrollback" || hit.id === "scheme" || hit.id === "inactive-streaming" || hit.id === "frame-rate" || hit.id === "terminal-scroll" || hit.id === "sidebar-host-grouping" || hit.id === "single-click-internal-links")) {
       if (hit.id === "scheme") adjustScheme(-1);
       else if (hit.id === "inactive-streaming") adjustInactiveStreaming();
       else if (hit.id === "frame-rate") adjustFrameRate(-1);
       else if (hit.id === "terminal-scroll") adjustTerminalScroll();
       else if (hit.id === "sidebar-host-grouping") toggleSidebarHostGrouping();
+      else if (hit.id === "single-click-internal-links") toggleSingleClickInternalLinks();
       else adjustNumber(hit.id, -1);
       return;
     }
@@ -655,6 +671,8 @@ export function OpenTuiSettingsModal({
 
   const sidebarGroupingItem = layout.items.find((item): item is LayoutChoice =>
     item.kind === "choice" && item.id === "sidebar-host-grouping");
+  const singleClickLinksItem = layout.items.find((item): item is LayoutChoice =>
+    item.kind === "choice" && item.id === "single-click-internal-links");
   const contentTop = 4;
   const footerTop = Math.max(contentTop + 1, semanticMetrics.rows - 3);
   const groupingRow = sidebarGroupingItem
@@ -663,6 +681,12 @@ export function OpenTuiSettingsModal({
   const groupingVisible = Boolean(sidebarGroupingItem
     && groupingRow >= contentTop
     && groupingRow + sidebarGroupingItem.height <= footerTop);
+  const singleClickLinksRow = singleClickLinksItem
+    ? contentTop + singleClickLinksItem.start - scrollOffset
+    : -1;
+  const singleClickLinksVisible = Boolean(singleClickLinksItem
+    && singleClickLinksRow >= contentTop
+    && singleClickLinksRow + singleClickLinksItem.height <= footerTop);
   const saveCol = Math.max(2, semanticMetrics.cols - 9);
 
   return (
@@ -699,6 +723,24 @@ export function OpenTuiSettingsModal({
             aria-label="Group sidebar sessions by host"
             aria-pressed={draft.groupSidebarSessionsByHost}
             onClick={toggleSidebarHostGrouping}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" || event.key === " ") event.stopPropagation();
+            }}
+          />
+        ) : null}
+        {singleClickLinksVisible && singleClickLinksItem ? (
+          <button
+            type="button"
+            className="open-tui-settings-semantic"
+            style={{
+              top: singleClickLinksRow * semanticMetrics.height,
+              height: singleClickLinksItem.height * semanticMetrics.height,
+              left: semanticMetrics.width,
+              right: semanticMetrics.width,
+            }}
+            aria-label="Single-click internal links"
+            aria-pressed={draft.singleClickInternalLinks}
+            onClick={toggleSingleClickInternalLinks}
             onKeyDown={(event) => {
               if (event.key === "Enter" || event.key === " ") event.stopPropagation();
             }}
@@ -793,6 +835,13 @@ const buildLayout = (
     id: "sidebar-host-grouping",
     label: "sidebar grouping",
     value: draft.groupSidebarSessionsByHost ? "Grouped" : "Global tree",
+    height: 2,
+  });
+  push({
+    kind: "choice",
+    id: "single-click-internal-links",
+    label: "side panel links",
+    value: draft.singleClickInternalLinks ? "Single click" : "Ctrl+Click",
     height: 2,
   });
   push({

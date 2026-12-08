@@ -17,6 +17,7 @@ export const defaultSettings: WmuxSettings = {
   tuiFrameRate: 15,
   terminalScrollMode: "batched",
   groupSidebarSessionsByHost: true,
+  singleClickInternalLinks: false,
   machineAliases: {},
   collapsedWorkspaceIds: [],
   favoriteWorkspaceIds: [],
@@ -216,6 +217,9 @@ const normalizeSettings = (
   groupSidebarSessionsByHost: typeof settings.groupSidebarSessionsByHost === "boolean"
     ? settings.groupSidebarSessionsByHost
     : defaultSettings.groupSidebarSessionsByHost,
+  singleClickInternalLinks: typeof settings.singleClickInternalLinks === "boolean"
+    ? settings.singleClickInternalLinks
+    : defaultSettings.singleClickInternalLinks,
   machineAliases: Object.fromEntries(
     Object.entries(settings.machineAliases ?? {})
       .map(([machineId, alias]) => [machineId, cleanAlias(alias)] as const)
