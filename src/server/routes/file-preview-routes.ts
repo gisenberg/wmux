@@ -24,6 +24,7 @@ const IMAGE_MIME_BY_EXT: Record<string, string> = {
 };
 
 const MARKDOWN_EXTS = new Set([".md", ".markdown", ".mdx"]);
+const HTML_EXTS = new Set([".html", ".htm"]);
 
 const safeInlineFilename = (name: string): string =>
   name.replace(/[^\w .()[\]-]+/g, "_").slice(0, 120) || "file";
@@ -162,10 +163,15 @@ export const filePreviewRoutes: readonly ApiRoute[] = [
 
       const content = buffer.toString("utf8");
       const lineCount = content.length === 0 ? 0 : content.split("\n").length;
+      const kind = MARKDOWN_EXTS.has(file.ext)
+        ? "markdown"
+        : HTML_EXTS.has(file.ext)
+          ? "html"
+          : "text";
       sendJson(
         200,
         {
-          kind: MARKDOWN_EXTS.has(file.ext) ? "markdown" : "text",
+          kind,
           path: file.requestedPath,
           realPath: file.realPath,
           name: file.name,

@@ -22,6 +22,9 @@ test("file preview routes require auth and serve text, markdown, images, svg, pd
   const mdFile = path.join(directory, "notes.md");
   fs.writeFileSync(mdFile, "# Heading\n\n- item one\n", "utf8");
 
+  const htmlFile = path.join(directory, "report.html");
+  fs.writeFileSync(htmlFile, "<!doctype html><html><body><h1>Report</h1></body></html>\n", "utf8");
+
   const pngFile = path.join(directory, "dot.png");
   const pngBytes = Buffer.from(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2mEAAAAASUVORK5CYII=",
@@ -89,6 +92,16 @@ test("file preview routes require auth and serve text, markdown, images, svg, pd
     const mdBody = await mdRes.json() as Record<string, unknown>;
     assert.equal(mdBody.kind, "markdown");
     assert.equal(mdBody.name, "notes.md");
+
+    // HTML preview.
+    const htmlRes = await fetch(`${baseUrl}/api/file-preview?path=${encodeURIComponent(htmlFile)}`, {
+      headers: authHeader,
+    });
+    assert.equal(htmlRes.status, 200);
+    const htmlBody = await htmlRes.json() as Record<string, unknown>;
+    assert.equal(htmlBody.kind, "html");
+    assert.equal(htmlBody.name, "report.html");
+    assert.match(String(htmlBody.content), /<h1>Report<\/h1>/);
 
     // Image metadata + raw bytes.
     const pngMetaRes = await fetch(`${baseUrl}/api/file-preview?path=${encodeURIComponent(pngFile)}`, {

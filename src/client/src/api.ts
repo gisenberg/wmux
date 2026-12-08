@@ -115,7 +115,7 @@ export interface KittyGraphicsSourceRequest {
 
 export type FilePreviewPayload =
   | {
-      kind: "text" | "markdown";
+      kind: "text" | "markdown" | "html";
       path: string;
       realPath: string;
       name: string;

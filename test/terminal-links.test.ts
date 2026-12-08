@@ -708,4 +708,32 @@ test("classifies local/tailnet web URLs and file:// links for the side panel wit
   const matches = findTerminalUrlLinks(buffer, 0);
   assert.equal(matches.length, 1);
   assert.equal(matches[0]!.text, fileUrl);
+
+  // Plain absolute POSIX file paths (without file://) also become clickable side-panel links
+  // without interfering with http(s) URLs or single-segment paths.
+  const pathBuffer = makeBuffer(
+    [
+      { text: "Report: /home/iceparrot/reports/daily.html and /mnt/storage/sw_projects/wmux/README.md#L10-L20", cols: 120 },
+      { text: "Error at /tmp/demo/app.ts:42:5 (see https://example.com/docs/guide.html)", cols: 120 },
+      { text: "Not paths: /index.html relative/dir/file.md /a/../b/c.md", cols: 120 },
+    ],
+    120,
+  );
+  const row0 = findTerminalUrlLinks(pathBuffer, 0);
+  assert.deepEqual(
+    row0.map((m) => m.text),
+    [
+      "file:///home/iceparrot/reports/daily.html",
+      "file:///mnt/storage/sw_projects/wmux/README.md#L10-L20",
+    ],
+  );
+  const row1 = findTerminalUrlLinks(pathBuffer, 1);
+  assert.deepEqual(
+    row1.map((m) => m.text),
+    [
+      "https://example.com/docs/guide.html",
+      "file:///tmp/demo/app.ts:42:5",
+    ],
+  );
+  assert.deepEqual(findTerminalUrlLinks(pathBuffer, 2), []);
 });

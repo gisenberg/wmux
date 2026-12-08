@@ -9,7 +9,11 @@ import {
   FileText,
   Globe,
   Image as ImageIcon,
+  Maximize2,
+  Minimize2,
   RefreshCw,
+  Table2,
+  WrapText,
   X,
 } from "lucide-react";
 import { api, type FilePreviewPayload } from "./api";
@@ -39,6 +43,8 @@ export interface PreviewSidePanelProps {
   onOpenLink: (url: string) => void;
 }
 
+const MAX_CSV_TABLE_ROWS = 2_000;
+
 const formatByteSize = (bytes: number): string => {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
@@ -58,10 +64,8 @@ const dirnameOfPath = (filePath: string): string => {
   return normalized.slice(0, index);
 };
 
-const resolveRelativePosixPath = (baseDir: string, relativeRef: string): string => {
-  const [rawPath, hashPart] = relativeRef.split("#", 2);
-  const pathPart = (rawPath ?? "").split("?", 1)[0] ?? "";
-  const combined = pathPart.startsWith("/") ? pathPart : `${baseDir}/${pathPart}`;
+const normalizePosixPath = (baseDir: string, relativeRef: string): string => {
+  const combined = relativeRef.startsWith("/") ? relativeRef : `${baseDir}/${relativeRef}`;
   const parts: string[] = [];
   for (const segment of combined.split("/")) {
     if (!segment || segment === ".") continue;
@@ -71,9 +75,33 @@ const resolveRelativePosixPath = (baseDir: string, relativeRef: string): string 
       parts.push(segment);
     }
   }
-  const encodedPath = `/${parts.map((part) => encodeURIComponent(part)).join("/")}`;
+  return `/${parts.join("/")}`;
+};
+
+const resolveRelativePosixPath = (baseDir: string, relativeRef: string): string => {
+  const [rawPath, hashPart] = relativeRef.split("#", 2);
+  const pathPart = (rawPath ?? "").split("?", 1)[0] ?? "";
+  let decoded = pathPart;
+  try {
+    decoded = decodeURIComponent(pathPart);
+  } catch {
+    // keep raw
+  }
+  const normalized = normalizePosixPath(baseDir, decoded);
+  const encodedPath = normalized
+    .split("/")
+    .map((part) => encodeURIComponent(part))
+    .join("/");
   return hashPart ? `file://${encodedPath}#${hashPart}` : `file://${encodedPath}`;
 };
+
+const slugifyHeading = (text: string): string =>
+  text
+    .toLowerCase()
+    .replace(/[`*_~[\]()]/g, "")
+    .replace(/[^a-z0-9\s-]/g, "")
+    .trim()
+    .replace(/\s+/g, "-");
 
 const webPreviewTitle = (rawUrl: string): string => {
   try {
@@ -96,14 +124,182 @@ const lineBadgeLabel = (startLine?: number, endLine?: number): string | null => 
   return `L${startLine}`;
 };
 
+const parseDelimitedTable = (
+  content: string,
+  delimiter: "," | "\t",
+  maxRows = MAX_CSV_TABLE_ROWS,
+): { headers: string[]; rows: string[][]; truncatedRows: boolean } => {
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let cell = "";
+  let inQuotes = false;
+  let truncatedRows = false;
+
+  for (let i = 0; i < content.length; i += 1) {
+    const ch = content[i]!;
+    if (inQuotes) {
+      if (ch === '"') {
+        if (content[i + 1] === '"') {
+          cell += '"';
+          i += 1;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        cell += ch;
+      }
+      continue;
+    }
+    if (ch === '"' && cell.length === 0) {
+      inQuotes = true;
+    } else if (ch === delimiter) {
+      row.push(cell);
+      cell = "";
+    } else if (ch === "\r" || ch === "\n") {
+      if (ch === "\r" && content[i + 1] === "\n") i += 1;
+      row.push(cell);
+      cell = "";
+      if (row.some((value) => value.length > 0)) {
+        rows.push(row);
+        if (rows.length > maxRows + 1) {
+          truncatedRows = true;
+          rows.pop();
+          break;
+        }
+      }
+      row = [];
+    } else {
+      cell += ch;
+    }
+  }
+  if (!truncatedRows && (cell.length > 0 || row.length > 0)) {
+    row.push(cell);
+    if (row.some((value) => value.length > 0)) {
+      rows.push(row);
+    }
+  }
+
+  const headers = rows[0] ?? [];
+  return { headers, rows: rows.slice(1), truncatedRows };
+};
+
+const MarkdownLocalImage = memo(function MarkdownLocalImage({
+  src,
+  alt,
+  baseDir,
+}: {
+  src: string;
+  alt: string;
+  baseDir: string;
+}) {
+  const isRemoteOrData =
+    /^https?:\/\//i.test(src) || /^data:image\//i.test(src);
+  const resolvedLocalPath = useMemo(() => {
+    if (isRemoteOrData) return null;
+    if (/^file:\/\//i.test(src)) {
+      try {
+        return decodeURIComponent(new URL(src).pathname);
+      } catch {
+        return null;
+      }
+    }
+    const clean = src.split(/[?#]/, 1)[0] ?? "";
+    let decoded = clean;
+    try {
+      decoded = decodeURIComponent(clean);
+    } catch {
+      // keep raw
+    }
+    return normalizePosixPath(baseDir, decoded);
+  }, [baseDir, isRemoteOrData, src]);
+
+  const [blobUrl, setBlobUrl] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    if (!resolvedLocalPath) return;
+    let cancelled = false;
+    let objectUrl: string | null = null;
+    setFailed(false);
+    setBlobUrl(null);
+    void api
+      .fetchPreviewFileBlob(resolvedLocalPath)
+      .then((blob) => {
+        if (cancelled) return;
+        objectUrl = URL.createObjectURL(blob);
+        setBlobUrl(objectUrl);
+      })
+      .catch(() => {
+        if (!cancelled) setFailed(true);
+      });
+    return () => {
+      cancelled = true;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [resolvedLocalPath]);
+
+  if (isRemoteOrData) {
+    return <img src={src} alt={alt} className="preview-md-img" loading="lazy" />;
+  }
+  if (failed) {
+    return (
+      <span className="preview-md-img-missing" title={resolvedLocalPath ?? src}>
+        [image unavailable: {alt || basenameOfPath(resolvedLocalPath ?? src)}]
+      </span>
+    );
+  }
+  if (!blobUrl) {
+    return <span className="preview-md-img-loading">Loading image…</span>;
+  }
+  return <img src={blobUrl} alt={alt} className="preview-md-img" title={resolvedLocalPath ?? undefined} />;
+});
+
+const MarkdownCodeBlock = memo(function MarkdownCodeBlock({
+  lang,
+  code,
+  onCopyText,
+}: {
+  lang: string;
+  code: string;
+  onCopyText: (text: string) => void;
+}) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <div className="preview-md-pre-wrap">
+      <div className="preview-md-code-bar">
+        <span className="preview-md-code-lang">{lang || "code"}</span>
+        <button
+          type="button"
+          className="preview-md-code-copy"
+          title="Copy code block"
+          onClick={() => {
+            onCopyText(code);
+            setCopied(true);
+            window.setTimeout(() => setCopied(false), 1400);
+          }}
+        >
+          {copied ? <Check size={11} /> : <Copy size={11} />}
+          <span>{copied ? "Copied" : "Copy"}</span>
+        </button>
+      </div>
+      <pre className="preview-md-pre">
+        <code>{code}</code>
+      </pre>
+    </div>
+  );
+});
+
 const renderInlineMarkdown = (
   text: string,
   baseDir: string,
   onOpenLink: (url: string) => void,
+  onScrollAnchor: (slug: string) => void,
   keyPrefix: string,
+  depth = 0,
 ): ReactNode[] => {
   const nodes: ReactNode[] = [];
-  const tokenRegex = /(`[^`\n]+`)|(\[([^\]]+)\]\(([^)\s]+)\))|(\*\*([^*\n]+)\*\*)|(\*([^*\n]+)\*)/g;
+  const tokenRegex =
+    /(`[^`\n]+`)|(!\[([^\]]*)\]\(([^)\s]+)\))|(\[([^\]]+)\]\(([^)\s]+)\))|(\*\*\*([^*\n]+)\*\*\*)|(\*\*([^*\n]+)\*\*)|(~~([^~\n]+)~~)|(\*([^*\n]+)\*)|(https?:\/\/[^\s<>()]+[^\s<>().,;!?\]])/g;
   let lastIndex = 0;
   let match: RegExpExecArray | null = tokenRegex.exec(text);
   let partIdx = 0;
@@ -118,15 +314,29 @@ const renderInlineMarkdown = (
           {match[1].slice(1, -1)}
         </code>,
       );
-    } else if (match[2] && match[3] !== undefined && match[4] !== undefined) {
-      const label = match[3];
-      const href = match[4];
+    } else if (match[2] && match[4] !== undefined) {
+      nodes.push(
+        <MarkdownLocalImage
+          key={`${keyPrefix}-img-${partIdx}`}
+          alt={match[3] ?? ""}
+          src={match[4]}
+          baseDir={baseDir}
+        />,
+      );
+    } else if (match[5] && match[6] !== undefined && match[7] !== undefined) {
+      const label = match[6];
+      const href = match[7];
+      const isHashOnly = href.startsWith("#");
       const resolvedHref =
-        /^[a-z][a-z0-9+.-]*:/i.test(href)
+        isHashOnly
           ? href
-          : href.startsWith("#")
+          : /^[a-z][a-z0-9+.-]*:/i.test(href)
             ? href
             : resolveRelativePosixPath(baseDir, href);
+      const renderedLabel =
+        depth < 2
+          ? renderInlineMarkdown(label, baseDir, onOpenLink, onScrollAnchor, `${keyPrefix}-al-${partIdx}`, depth + 1)
+          : label;
       nodes.push(
         <a
           key={`${keyPrefix}-a-${partIdx}`}
@@ -135,16 +345,44 @@ const renderInlineMarkdown = (
           title={href}
           onClick={(event) => {
             event.preventDefault();
-            if (!href.startsWith("#")) onOpenLink(resolvedHref);
+            if (isHashOnly) {
+              onScrollAnchor(slugifyHeading(href.slice(1)));
+            } else {
+              onOpenLink(resolvedHref);
+            }
           }}
         >
-          {label}
+          {renderedLabel}
         </a>,
       );
-    } else if (match[5] && match[6] !== undefined) {
-      nodes.push(<strong key={`${keyPrefix}-b-${partIdx}`}>{match[6]}</strong>);
-    } else if (match[7] && match[8] !== undefined) {
-      nodes.push(<em key={`${keyPrefix}-i-${partIdx}`}>{match[8]}</em>);
+    } else if (match[8] && match[9] !== undefined) {
+      nodes.push(
+        <strong key={`${keyPrefix}-bi-${partIdx}`}>
+          <em>{match[9]}</em>
+        </strong>,
+      );
+    } else if (match[10] && match[11] !== undefined) {
+      nodes.push(<strong key={`${keyPrefix}-b-${partIdx}`}>{match[11]}</strong>);
+    } else if (match[12] && match[13] !== undefined) {
+      nodes.push(<del key={`${keyPrefix}-del-${partIdx}`}>{match[13]}</del>);
+    } else if (match[14] && match[15] !== undefined) {
+      nodes.push(<em key={`${keyPrefix}-i-${partIdx}`}>{match[15]}</em>);
+    } else if (match[16]) {
+      const url = match[16];
+      nodes.push(
+        <a
+          key={`${keyPrefix}-u-${partIdx}`}
+          className="preview-md-link"
+          href={url}
+          title={url}
+          onClick={(event) => {
+            event.preventDefault();
+            onOpenLink(url);
+          }}
+        >
+          {url}
+        </a>,
+      );
     }
     lastIndex = tokenRegex.lastIndex;
     partIdx += 1;
@@ -157,16 +395,39 @@ const renderInlineMarkdown = (
   return nodes;
 };
 
+type MarkdownAlertKind = "note" | "tip" | "important" | "warning" | "caution";
+
+const ALERT_LABELS: Record<MarkdownAlertKind, string> = {
+  note: "Note",
+  tip: "Tip",
+  important: "Important",
+  warning: "Warning",
+  caution: "Caution",
+};
+
 const MarkdownPreviewBody = memo(function MarkdownPreviewBody({
   content,
   filePath,
   onOpenLink,
+  onCopyText,
 }: {
   content: string;
   filePath: string;
   onOpenLink: (url: string) => void;
+  onCopyText: (text: string) => void;
 }) {
   const baseDir = useMemo(() => dirnameOfPath(filePath), [filePath]);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+
+  const scrollToAnchor = useMemo(
+    () => (slug: string) => {
+      const root = containerRef.current;
+      if (!root || !slug) return;
+      const target = root.querySelector(`[data-md-anchor="${CSS.escape(slug)}"]`);
+      target?.scrollIntoView({ behavior: "smooth", block: "start" });
+    },
+    [],
+  );
 
   const blocks = useMemo(() => {
     const lines = content.replace(/\r\n/g, "\n").split("\n");
@@ -187,6 +448,7 @@ const MarkdownPreviewBody = memo(function MarkdownPreviewBody({
       if (fenceMatch) {
         const fence = fenceMatch[1]!;
         const lang = (fenceMatch[2] ?? "").trim();
+        const startIdx = i;
         const codeLines: string[] = [];
         i += 1;
         while (i < lines.length && !lines[i]!.trim().startsWith(fence)) {
@@ -195,22 +457,30 @@ const MarkdownPreviewBody = memo(function MarkdownPreviewBody({
         }
         if (i < lines.length) i += 1;
         elements.push(
-          <pre key={`code-${i}`} className="preview-md-pre">
-            {lang ? <div className="preview-md-code-lang">{lang}</div> : null}
-            <code>{codeLines.join("\n")}</code>
-          </pre>,
+          <MarkdownCodeBlock
+            key={`code-${startIdx}`}
+            lang={lang}
+            code={codeLines.join("\n")}
+            onCopyText={onCopyText}
+          />,
         );
         continue;
       }
 
       // Heading
-      const headingMatch = /^(#{1,6})\s+(.+)$/.exec(trimmed);
+      const headingMatch = /^(#{1,6})\s+(.+?)\s*#*$/.exec(trimmed);
       if (headingMatch) {
         const level = headingMatch[1]!.length;
-        const body = renderInlineMarkdown(headingMatch[2]!, baseDir, onOpenLink, `h-${i}`);
+        const rawHeading = headingMatch[2]!;
+        const slug = slugifyHeading(rawHeading);
+        const body = renderInlineMarkdown(rawHeading, baseDir, onOpenLink, scrollToAnchor, `h-${i}`);
         const Tag = (`h${Math.min(6, level)}` as "h1" | "h2" | "h3" | "h4" | "h5" | "h6");
         elements.push(
-          <Tag key={`h-${i}`} className={`preview-md-h preview-md-h${level}`}>
+          <Tag
+            key={`h-${i}`}
+            data-md-anchor={slug || undefined}
+            className={`preview-md-h preview-md-h${level}`}
+          >
             {body}
           </Tag>,
         );
@@ -225,7 +495,7 @@ const MarkdownPreviewBody = memo(function MarkdownPreviewBody({
         continue;
       }
 
-      // Blockquote
+      // Blockquote / GitHub Alert callout
       if (trimmed.startsWith(">")) {
         const quoteLines: string[] = [];
         const startIdx = i;
@@ -233,28 +503,75 @@ const MarkdownPreviewBody = memo(function MarkdownPreviewBody({
           quoteLines.push(lines[i]!.trim().replace(/^>\s?/, ""));
           i += 1;
         }
-        elements.push(
-          <blockquote key={`bq-${startIdx}`} className="preview-md-blockquote">
-            {quoteLines.map((qLine, qIdx) => (
-              <p key={`bqp-${qIdx}`}>{renderInlineMarkdown(qLine, baseDir, onOpenLink, `bq-${startIdx}-${qIdx}`)}</p>
-            ))}
-          </blockquote>,
-        );
+        const firstLine = quoteLines[0] ?? "";
+        const alertMatch = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]$/i.exec(firstLine.trim());
+        if (alertMatch) {
+          const alertKind = alertMatch[1]!.toLowerCase() as MarkdownAlertKind;
+          const bodyLines = quoteLines.slice(1).filter((entry) => entry.length > 0);
+          elements.push(
+            <div key={`alert-${startIdx}`} className={`preview-md-alert preview-md-alert-${alertKind}`}>
+              <div className="preview-md-alert-title">{ALERT_LABELS[alertKind]}</div>
+              {bodyLines.map((qLine, qIdx) => (
+                <p key={`ap-${qIdx}`}>
+                  {renderInlineMarkdown(qLine, baseDir, onOpenLink, scrollToAnchor, `al-${startIdx}-${qIdx}`)}
+                </p>
+              ))}
+            </div>,
+          );
+        } else {
+          elements.push(
+            <blockquote key={`bq-${startIdx}`} className="preview-md-blockquote">
+              {quoteLines.map((qLine, qIdx) => (
+                <p key={`bqp-${qIdx}`}>
+                  {renderInlineMarkdown(qLine, baseDir, onOpenLink, scrollToAnchor, `bq-${startIdx}-${qIdx}`)}
+                </p>
+              ))}
+            </blockquote>,
+          );
+        }
         continue;
       }
 
-      // Unordered list
+      // Unordered list (with optional task checkboxes & indentation)
       if (/^[-*+]\s+/.test(trimmed)) {
-        const items: string[] = [];
+        const items: Array<{ indent: number; text: string; checked?: boolean }> = [];
         const startIdx = i;
         while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i]!)) {
-          items.push(lines[i]!.replace(/^\s*[-*+]\s+/, ""));
+          const rawLine = lines[i]!;
+          const indentMatch = /^(\s*)[-*+]\s+(.*)$/.exec(rawLine);
+          if (!indentMatch) break;
+          const indent = Math.min(4, Math.floor((indentMatch[1]?.length ?? 0) / 2));
+          let itemText = indentMatch[2] ?? "";
+          let checked: boolean | undefined;
+          const taskMatch = /^\[([ xX])\]\s+(.*)$/.exec(itemText);
+          if (taskMatch) {
+            checked = taskMatch[1]!.toLowerCase() === "x";
+            itemText = taskMatch[2] ?? "";
+          }
+          items.push({ indent, text: itemText, checked });
           i += 1;
         }
         elements.push(
           <ul key={`ul-${startIdx}`} className="preview-md-list">
             {items.map((item, idx) => (
-              <li key={`uli-${idx}`}>{renderInlineMarkdown(item, baseDir, onOpenLink, `ul-${startIdx}-${idx}`)}</li>
+              <li
+                key={`uli-${idx}`}
+                className={item.checked !== undefined ? "preview-md-task-item" : undefined}
+                style={item.indent > 0 ? { marginLeft: `${item.indent * 16}px` } : undefined}
+              >
+                {item.checked !== undefined ? (
+                  <input
+                    type="checkbox"
+                    checked={item.checked}
+                    readOnly
+                    tabIndex={-1}
+                    className="preview-md-task-box"
+                  />
+                ) : null}
+                <span>
+                  {renderInlineMarkdown(item.text, baseDir, onOpenLink, scrollToAnchor, `ul-${startIdx}-${idx}`)}
+                </span>
+              </li>
             ))}
           </ul>,
         );
@@ -263,16 +580,24 @@ const MarkdownPreviewBody = memo(function MarkdownPreviewBody({
 
       // Ordered list
       if (/^\d+\.\s+/.test(trimmed)) {
-        const items: string[] = [];
+        const items: Array<{ indent: number; text: string }> = [];
         const startIdx = i;
         while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i]!)) {
-          items.push(lines[i]!.replace(/^\s*\d+\.\s+/, ""));
+          const indentMatch = /^(\s*)\d+\.\s+(.*)$/.exec(lines[i]!);
+          if (!indentMatch) break;
+          const indent = Math.min(4, Math.floor((indentMatch[1]?.length ?? 0) / 2));
+          items.push({ indent, text: indentMatch[2] ?? "" });
           i += 1;
         }
         elements.push(
           <ol key={`ol-${startIdx}`} className="preview-md-list">
             {items.map((item, idx) => (
-              <li key={`oli-${idx}`}>{renderInlineMarkdown(item, baseDir, onOpenLink, `ol-${startIdx}-${idx}`)}</li>
+              <li
+                key={`oli-${idx}`}
+                style={item.indent > 0 ? { marginLeft: `${item.indent * 16}px` } : undefined}
+              >
+                {renderInlineMarkdown(item.text, baseDir, onOpenLink, scrollToAnchor, `ol-${startIdx}-${idx}`)}
+              </li>
             ))}
           </ol>,
         );
@@ -306,7 +631,9 @@ const MarkdownPreviewBody = memo(function MarkdownPreviewBody({
               <thead>
                 <tr>
                   {headers.map((cell, cIdx) => (
-                    <th key={`th-${cIdx}`}>{renderInlineMarkdown(cell, baseDir, onOpenLink, `th-${startIdx}-${cIdx}`)}</th>
+                    <th key={`th-${cIdx}`}>
+                      {renderInlineMarkdown(cell, baseDir, onOpenLink, scrollToAnchor, `th-${startIdx}-${cIdx}`)}
+                    </th>
                   ))}
                 </tr>
               </thead>
@@ -315,7 +642,13 @@ const MarkdownPreviewBody = memo(function MarkdownPreviewBody({
                   <tr key={`tr-${rIdx}`}>
                     {headers.map((_, cIdx) => (
                       <td key={`td-${cIdx}`}>
-                        {renderInlineMarkdown(row[cIdx] ?? "", baseDir, onOpenLink, `td-${startIdx}-${rIdx}-${cIdx}`)}
+                        {renderInlineMarkdown(
+                          row[cIdx] ?? "",
+                          baseDir,
+                          onOpenLink,
+                          scrollToAnchor,
+                          `td-${startIdx}-${rIdx}-${cIdx}`,
+                        )}
                       </td>
                     ))}
                   </tr>
@@ -340,15 +673,67 @@ const MarkdownPreviewBody = memo(function MarkdownPreviewBody({
       }
       elements.push(
         <p key={`p-${startIdx}`} className="preview-md-p">
-          {renderInlineMarkdown(paraLines.join(" "), baseDir, onOpenLink, `p-${startIdx}`)}
+          {renderInlineMarkdown(paraLines.join(" "), baseDir, onOpenLink, scrollToAnchor, `p-${startIdx}`)}
         </p>,
       );
     }
 
     return elements;
-  }, [baseDir, content, onOpenLink]);
+  }, [baseDir, content, onCopyText, onOpenLink, scrollToAnchor]);
 
-  return <div className="preview-md-body">{blocks}</div>;
+  return (
+    <div ref={containerRef} className="preview-md-body">
+      {blocks}
+    </div>
+  );
+});
+
+const CsvTablePreviewBody = memo(function CsvTablePreviewBody({
+  content,
+  delimiter,
+  truncatedFile,
+  totalBytes,
+}: {
+  content: string;
+  delimiter: "," | "\t";
+  truncatedFile: boolean;
+  totalBytes: number;
+}) {
+  const parsed = useMemo(() => parseDelimitedTable(content, delimiter), [content, delimiter]);
+  return (
+    <div className="preview-csv-scroll">
+      {truncatedFile ? (
+        <div className="preview-truncated-banner" role="status">
+          Showing first 2 MiB of {formatByteSize(totalBytes)}
+        </div>
+      ) : null}
+      {parsed.truncatedRows ? (
+        <div className="preview-truncated-banner" role="status">
+          Showing first {MAX_CSV_TABLE_ROWS.toLocaleString()} rows (switch to Raw for full text)
+        </div>
+      ) : null}
+      <table className="preview-csv-table">
+        <thead>
+          <tr>
+            <th className="preview-csv-rownum">#</th>
+            {parsed.headers.map((header, idx) => (
+              <th key={`h-${idx}`}>{header}</th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {parsed.rows.map((row, rIdx) => (
+            <tr key={`r-${rIdx}`}>
+              <td className="preview-csv-rownum">{rIdx + 1}</td>
+              {parsed.headers.map((_, cIdx) => (
+                <td key={`c-${cIdx}`}>{row[cIdx] ?? ""}</td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
 });
 
 const TextPreviewBody = memo(function TextPreviewBody({
@@ -357,12 +742,14 @@ const TextPreviewBody = memo(function TextPreviewBody({
   totalBytes,
   startLine,
   endLine,
+  wrapLines,
 }: {
   content: string;
   truncated: boolean;
   totalBytes: number;
   startLine?: number;
   endLine?: number;
+  wrapLines: boolean;
 }) {
   const lines = useMemo(() => content.replace(/\r\n/g, "\n").split("\n"), [content]);
   const highlightStart = startLine;
@@ -384,7 +771,11 @@ const TextPreviewBody = memo(function TextPreviewBody({
           Showing first 2 MiB of {formatByteSize(totalBytes)}
         </div>
       ) : null}
-      <div className="preview-code-lines" role="region" aria-label="File contents">
+      <div
+        className={`preview-code-lines${wrapLines ? " wrap" : ""}`}
+        role="region"
+        aria-label="File contents"
+      >
         {lines.map((line, index) => {
           const lineNumber = index + 1;
           const highlighted =
@@ -424,16 +815,22 @@ export const PreviewSidePanel = memo(function PreviewSidePanel({
   const [fileError, setFileError] = useState<string | null>(null);
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
   const [imageDimensions, setImageDimensions] = useState<{ width: number; height: number } | null>(null);
-  const [markdownMode, setMarkdownMode] = useState<"rendered" | "raw">(
+  const [imageActualSize, setImageActualSize] = useState(false);
+  const [viewMode, setViewMode] = useState<"rendered" | "raw">(
     entry.kind === "file" && entry.startLine !== undefined ? "raw" : "rendered",
   );
+  const [wrapLines, setWrapLines] = useState(false);
   const [copied, setCopied] = useState(false);
+
+  const entryPath = entry.kind === "file" ? entry.path : "";
+  const entryStartLine = entry.kind === "file" ? entry.startLine : undefined;
 
   useEffect(() => {
     if (entry.kind === "file") {
-      setMarkdownMode(entry.startLine !== undefined ? "raw" : "rendered");
+      setViewMode(entry.startLine !== undefined ? "raw" : "rendered");
+      setImageActualSize(false);
     }
-  }, [entry.kind, entry.kind === "file" ? entry.path : "", entry.kind === "file" ? entry.startLine : undefined]);
+  }, [entry.kind, entryPath, entryStartLine]);
 
   useEffect(() => {
     if (entry.kind !== "file") {
@@ -480,7 +877,36 @@ export const PreviewSidePanel = memo(function PreviewSidePanel({
         URL.revokeObjectURL(createdObjectUrl);
       }
     };
-  }, [entry.kind, entry.kind === "file" ? entry.path : "", entry.reloadNonce]);
+  }, [entry.kind, entryPath, entry.reloadNonce]);
+
+  const isCsvOrTsv =
+    filePayload?.kind === "text" && (filePayload.ext === ".csv" || filePayload.ext === ".tsv");
+
+  const prettyJsonContent = useMemo(() => {
+    if (filePayload?.kind !== "text" || filePayload.ext !== ".json" || filePayload.truncated) {
+      return null;
+    }
+    try {
+      const formatted = JSON.stringify(JSON.parse(filePayload.content), null, 2);
+      return formatted !== filePayload.content ? formatted : null;
+    } catch {
+      return null;
+    }
+  }, [filePayload]);
+
+  const supportsRenderedToggle =
+    entry.kind === "file" &&
+    (filePayload?.kind === "markdown" ||
+      filePayload?.kind === "html" ||
+      isCsvOrTsv ||
+      prettyJsonContent !== null);
+
+  const showingRawText =
+    entry.kind === "file" &&
+    (filePayload?.kind === "text" && !isCsvOrTsv
+      ? true
+      : (filePayload?.kind === "markdown" || filePayload?.kind === "html" || isCsvOrTsv) &&
+        viewMode === "raw");
 
   const handleCopy = () => {
     onCopyText(entry.kind === "file" ? entry.path : entry.url);
@@ -497,15 +923,29 @@ export const PreviewSidePanel = memo(function PreviewSidePanel({
     entry.kind === "file" ? lineBadgeLabel(entry.startLine, entry.endLine) : null;
 
   const HeaderIcon =
-    entry.kind === "web"
+    entry.kind === "web" || filePayload?.kind === "html"
       ? Globe
       : filePayload?.kind === "image"
         ? ImageIcon
         : filePayload?.kind === "markdown"
           ? FileText
-          : filePayload?.kind === "text"
-            ? FileCode
-            : File;
+          : isCsvOrTsv
+            ? Table2
+            : filePayload?.kind === "text"
+              ? FileCode
+              : File;
+
+  const renderedToggleLabel = isCsvOrTsv
+    ? viewMode === "rendered"
+      ? "Raw"
+      : "Table"
+    : prettyJsonContent !== null
+      ? viewMode === "rendered"
+        ? "Raw"
+        : "Pretty"
+      : viewMode === "rendered"
+        ? "Raw"
+        : "View";
 
   return (
     <aside
@@ -515,7 +955,7 @@ export const PreviewSidePanel = memo(function PreviewSidePanel({
       onDragStart={(event) => {
         if (entry.kind === "web" || entry.kind === "file") {
           const target = event.target as HTMLElement | null;
-          if (!target?.closest(".preview-code-scroll, .preview-md-scroll")) {
+          if (!target?.closest(".preview-code-scroll, .preview-md-scroll, .preview-csv-scroll")) {
             event.preventDefault();
           }
         }
@@ -539,17 +979,46 @@ export const PreviewSidePanel = memo(function PreviewSidePanel({
           </div>
         </div>
         <div className="preview-side-panel-actions">
-          {entry.kind === "file" && filePayload?.kind === "markdown" ? (
+          {supportsRenderedToggle ? (
             <button
               type="button"
               className="preview-side-panel-btn preview-side-panel-mode-btn"
-              title={markdownMode === "rendered" ? "Show raw markdown" : "Show rendered markdown"}
+              title={`Switch to ${renderedToggleLabel} view`}
               onClick={() =>
-                setMarkdownMode((current) => (current === "rendered" ? "raw" : "rendered"))
+                setViewMode((current) => (current === "rendered" ? "raw" : "rendered"))
               }
             >
-              {markdownMode === "rendered" ? <Code2 size={13} /> : <FileText size={13} />}
-              <span>{markdownMode === "rendered" ? "Raw" : "View"}</span>
+              {viewMode === "rendered" ? (
+                <Code2 size={13} />
+              ) : isCsvOrTsv ? (
+                <Table2 size={13} />
+              ) : (
+                <FileText size={13} />
+              )}
+              <span>{renderedToggleLabel}</span>
+            </button>
+          ) : null}
+          {showingRawText ? (
+            <button
+              type="button"
+              className={`preview-side-panel-btn${wrapLines ? " active" : ""}`}
+              title={wrapLines ? "Disable word wrap" : "Wrap long lines"}
+              aria-label={wrapLines ? "Disable word wrap" : "Wrap long lines"}
+              aria-pressed={wrapLines}
+              onClick={() => setWrapLines((current) => !current)}
+            >
+              <WrapText size={13} />
+            </button>
+          ) : null}
+          {entry.kind === "file" && filePayload?.kind === "image" ? (
+            <button
+              type="button"
+              className={`preview-side-panel-btn${imageActualSize ? " active" : ""}`}
+              title={imageActualSize ? "Fit image to panel" : "Show actual size (100%)"}
+              aria-label={imageActualSize ? "Fit image to panel" : "Show actual size (100%)"}
+              onClick={() => setImageActualSize((current) => !current)}
+            >
+              {imageActualSize ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
             </button>
           ) : null}
           <button
@@ -596,7 +1065,7 @@ export const PreviewSidePanel = memo(function PreviewSidePanel({
         className="preview-side-panel-body"
         draggable={false}
         onPointerDown={() => {
-          if (entry.kind === "web") {
+          if (entry.kind === "web" || filePayload?.kind === "html") {
             window.getSelection()?.removeAllRanges();
           }
         }}
@@ -623,22 +1092,44 @@ export const PreviewSidePanel = memo(function PreviewSidePanel({
               Retry
             </button>
           </div>
-        ) : filePayload?.kind === "text" ? (
-          <TextPreviewBody
-            content={filePayload.content}
-            truncated={filePayload.truncated}
-            totalBytes={filePayload.bytes}
-            startLine={entry.startLine}
-            endLine={entry.endLine}
-          />
-        ) : filePayload?.kind === "markdown" ? (
-          markdownMode === "raw" ? (
+        ) : filePayload?.kind === "html" ? (
+          viewMode === "raw" ? (
             <TextPreviewBody
               content={filePayload.content}
               truncated={filePayload.truncated}
               totalBytes={filePayload.bytes}
               startLine={entry.startLine}
               endLine={entry.endLine}
+              wrapLines={wrapLines}
+            />
+          ) : (
+            <div className="preview-html-stage">
+              {filePayload.truncated ? (
+                <div className="preview-truncated-banner" role="status">
+                  Showing first 2 MiB of {formatByteSize(filePayload.bytes)}
+                </div>
+              ) : null}
+              <iframe
+                key={`html:${filePayload.realPath}#${entry.reloadNonce}`}
+                srcDoc={filePayload.content}
+                title={filePayload.name}
+                sandbox="allow-scripts allow-forms allow-popups"
+                referrerPolicy="no-referrer"
+                draggable={false}
+                onDragStart={(event) => event.preventDefault()}
+                className={`preview-side-panel-iframe preview-html-iframe${draggingResize ? " dragging" : ""}`}
+              />
+            </div>
+          )
+        ) : filePayload?.kind === "markdown" ? (
+          viewMode === "raw" ? (
+            <TextPreviewBody
+              content={filePayload.content}
+              truncated={filePayload.truncated}
+              totalBytes={filePayload.bytes}
+              startLine={entry.startLine}
+              endLine={entry.endLine}
+              wrapLines={wrapLines}
             />
           ) : (
             <div className="preview-md-scroll">
@@ -651,16 +1142,41 @@ export const PreviewSidePanel = memo(function PreviewSidePanel({
                 content={filePayload.content}
                 filePath={filePayload.realPath}
                 onOpenLink={onOpenLink}
+                onCopyText={onCopyText}
               />
             </div>
           )
+        ) : filePayload?.kind === "text" && isCsvOrTsv && viewMode === "rendered" ? (
+          <CsvTablePreviewBody
+            content={filePayload.content}
+            delimiter={filePayload.ext === ".tsv" ? "\t" : ","}
+            truncatedFile={filePayload.truncated}
+            totalBytes={filePayload.bytes}
+          />
+        ) : filePayload?.kind === "text" ? (
+          <TextPreviewBody
+            content={
+              prettyJsonContent !== null && viewMode === "rendered"
+                ? prettyJsonContent
+                : filePayload.content
+            }
+            truncated={filePayload.truncated}
+            totalBytes={filePayload.bytes}
+            startLine={
+              prettyJsonContent !== null && viewMode === "rendered" ? undefined : entry.startLine
+            }
+            endLine={
+              prettyJsonContent !== null && viewMode === "rendered" ? undefined : entry.endLine
+            }
+            wrapLines={wrapLines}
+          />
         ) : filePayload?.kind === "image" ? (
-          <div className="preview-image-stage">
+          <div className={`preview-image-stage${imageActualSize ? " actual-size" : ""}`}>
             {blobUrl ? (
               <img
                 src={blobUrl}
                 alt={filePayload.name}
-                className="preview-image-img"
+                className={`preview-image-img${imageActualSize ? " actual-size" : ""}`}
                 onLoad={(event) => {
                   const img = event.currentTarget;
                   if (img.naturalWidth > 0 && img.naturalHeight > 0) {

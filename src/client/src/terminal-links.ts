@@ -110,6 +110,12 @@ const URL_SCHEME_PREFIX =
   /^(?:(?:mailto:|tel:|magnet:|news:)|([a-z][a-z0-9+.-]{1,31}):\/\/)/i;
 const URL_REGEX =
   /(?<![a-z0-9_+-])(?:(?:mailto:|tel:|magnet:|news:)|([a-z][a-z0-9+.-]{1,31}):\/\/)[\w\-.~:\/?#@!$&*+,;=%()]+/gi;
+const LOCAL_FILE_EXT_PATTERN =
+  "md|markdown|mdx|html|htm|txt|log|json|jsonl|yaml|yml|toml|ini|conf|cfg|csv|tsv|xml|svg|png|jpe?g|gif|webp|avif|bmp|ico|pdf|tsx?|jsx?|mjs|cjs|py|sh|bash|zsh|css|scss|rs|go|c|h|cpp|hpp|java|rb|sql|diff|patch|service|timer";
+const LOCAL_FILE_PATH_REGEX = new RegExp(
+  `(?<![a-zA-Z0-9_./:-])(\\/(?:[A-Za-z0-9._@+-]+\\/)+[A-Za-z0-9._@+-]+\\.(?:${LOCAL_FILE_EXT_PATTERN}))(?::(\\d+)(?::(\\d+))?|#(L?\\d+(?:-L?\\d+)?))?(?![A-Za-z0-9_./:-])`,
+  "gi",
+);
 const URL_CONT_REGEX = /^[\w\-.~:\/?#@!$&*+,;=%()]+/;
 const TRAILING_PUNCTUATION = /[.,;!?\]]+$/;
 const URL_SYNTAX_CHAR = /[/?&=+%_~#@:0-9-]/;
@@ -477,6 +483,49 @@ export const findTerminalUrlLinks = (
       }
 
       match = URL_REGEX.exec(scanSlice);
+    }
+
+    // Also detect standalone absolute POSIX file paths (e.g. /path/to/report.html,
+    // /path/to/notes.md#L10-L20, /path/to/app.ts:42:5) when not overlapping a URL.
+    if (row === targetRow) {
+      LOCAL_FILE_PATH_REGEX.lastIndex = 0;
+      let pathMatch = LOCAL_FILE_PATH_REGEX.exec(scanSlice);
+      while (pathMatch !== null) {
+        const rawMatch = pathMatch[0];
+        const filePath = pathMatch[1];
+        const colonLine = pathMatch[2];
+        const colonCol = pathMatch[3];
+        const hashAnchor = pathMatch[4];
+        const startCol = scanStart + pathMatch.index;
+        const endCol = startCol + rawMatch.length - 1;
+        const overlapsExisting = found.some(
+          (existing) =>
+            isPositionInsideRange(startCol, row, existing.range) ||
+            isPositionInsideRange(endCol, row, existing.range),
+        );
+        if (!overlapsExisting && filePath && !filePath.includes("/../") && !filePath.endsWith("/..")) {
+          const encodedPath = filePath
+            .split("/")
+            .map((segment) => encodeURIComponent(segment))
+            .join("/");
+          let fileUrl = `file://${encodedPath}`;
+          if (hashAnchor) {
+            fileUrl += `#${hashAnchor}`;
+          } else if (colonLine) {
+            fileUrl += colonCol ? `:${colonLine}:${colonCol}` : `:${colonLine}`;
+          }
+          if (isSidePanelFileLinkUrl(fileUrl)) {
+            found.push({
+              text: fileUrl,
+              range: {
+                start: { x: startCol, y: row },
+                end: { x: endCol, y: row },
+              },
+            });
+          }
+        }
+        pathMatch = LOCAL_FILE_PATH_REGEX.exec(scanSlice);
+      }
     }
   }
 
