@@ -217,7 +217,7 @@ _TITLE_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _MAX_TITLE_UTF16_LENGTH = 4096
 _AGY_OBSERVER_TERMINAL_HTTP = frozenset({400, 401, 403, 404, 409})
 _AGY_OBSERVER_MAX_LIFETIME_MS = 24 * 60 * 60 * 1000
-_AGY_OBSERVER_VERSION = 4
+_AGY_OBSERVER_VERSION = 5
 
 
 def is_valid_exact_title(value):
@@ -729,7 +729,7 @@ def _agy_observer_paths(pane_id):
     )
 
 
-def _agy_transcript_ended_without_reply(transcript_path):
+def _agy_transcript_ends_with_unanswered_user_input(transcript_path):
     if not transcript_path:
         return False
     try:
@@ -744,8 +744,7 @@ def _agy_transcript_ended_without_reply(transcript_path):
             raw = handle.read()
     except OSError:
         return False
-    seen_user_input = False
-    has_reply_after_user_input = False
+    last_entry = None
     for line in raw.splitlines():
         line = line.strip()
         if not line:
@@ -754,17 +753,14 @@ def _agy_transcript_ended_without_reply(transcript_path):
             entry = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if not isinstance(entry, dict):
-            continue
-        entry_type = str(entry.get("type") or "")
-        entry_source = str(entry.get("source") or "")
-        if entry_type == "USER_INPUT" and entry_source == "USER_EXPLICIT":
-            seen_user_input = True
-            has_reply_after_user_input = False
-        elif entry_type == "PLANNER_RESPONSE" and entry_source == "MODEL":
-            if clean_message(entry.get("content") or ""):
-                has_reply_after_user_input = True
-    return seen_user_input and not has_reply_after_user_input
+        if isinstance(entry, dict):
+            last_entry = entry
+    if last_entry is None:
+        return False
+    return (
+        str(last_entry.get("type") or "") == "USER_INPUT"
+        and str(last_entry.get("source") or "") == "USER_EXPLICIT"
+    )
 
 
 def _arm_agy_pending_idle(pane_id, conversation_id, transcript_path="", mode="swarm"):
@@ -786,7 +782,7 @@ def _arm_agy_pending_idle(pane_id, conversation_id, transcript_path="", mode="sw
 
 
 def _update_agy_pending_idle_state(pane_id, expected_token, new_state):
-    if not (pane_id and expected_token and new_state in ("running", "completed")):
+    if not (pane_id and expected_token and new_state in ("running", "completed", "interrupted")):
         return False
     try:
         _state_path, _lock_path, idle_path = _agy_observer_paths(pane_id)
@@ -965,7 +961,17 @@ def run_agy_name_observer(data):
                                     or _default_agy_transcript_path(conversation_id, app_data_dir)
                                 )
                                 idle_mode = str(fresh_idle.get("mode") or "swarm")
-                                if idle_mode == "turn" and _agy_transcript_ended_without_reply(transcript_path):
+                                if idle_mode == "turn":
+                                    if not _agy_transcript_ends_with_unanswered_user_input(transcript_path):
+                                        # The turn already progressed past initial USER_INPUT (e.g. tool loop);
+                                        # a concurrent agy startup can temporarily reset conversation_summaries.db
+                                        # to IDLE, so never falsely interrupt or complete mid-turn.
+                                        _clear_agy_pending_idle(pane_id, expected_token=token)
+                                        idle_token = None
+                                        idle_armed = False
+                                        idle_state = ""
+                                        idle_since = None
+                                        continue
                                     reconcile_payload = {
                                         "agent": "agy",
                                         "title": "",
@@ -976,6 +982,7 @@ def run_agy_name_observer(data):
                                         "workspaceId": workspace_id,
                                         "tabId": tab_id,
                                     }
+                                    next_state = "interrupted"
                                 else:
                                     _t_title, t_summary, t_message = transcript_summary(transcript_path)
                                     reconcile_payload = {
@@ -990,17 +997,12 @@ def run_agy_name_observer(data):
                                     }
                                     if t_message:
                                         reconcile_payload["message"] = t_message
+                                    next_state = "completed"
                                 target_url = explicit_url or _wmux_url()
                                 try:
                                     post_json(target_url, reconcile_payload)
-                                    if idle_mode == "swarm":
-                                        _update_agy_pending_idle_state(pane_id, token, "completed")
-                                        idle_state = "completed"
-                                    else:
-                                        _clear_agy_pending_idle(pane_id, expected_token=token)
-                                        idle_token = None
-                                        idle_armed = False
-                                        idle_state = ""
+                                    _update_agy_pending_idle_state(pane_id, token, next_state)
+                                    idle_state = next_state
                                     idle_since = None
                                 except urllib.error.HTTPError as error:
                                     if error.code in _AGY_OBSERVER_TERMINAL_HTTP:
@@ -1010,7 +1012,7 @@ def run_agy_name_observer(data):
                                     pass
                     else:
                         idle_since = None
-                elif idle_state == "completed":
+                elif idle_state in ("completed", "interrupted"):
                     idle_since = None
                     if db_idle is False:
                         fresh_idle = _read_observer_state(idle_path)
@@ -1018,7 +1020,7 @@ def run_agy_name_observer(data):
                             fresh_idle is not None
                             and fresh_idle.get("conversationId") == conversation_id
                             and fresh_idle.get("token") == token
-                            and str(fresh_idle.get("state") or "running") == "completed"
+                            and str(fresh_idle.get("state") or "running") == idle_state
                         ):
                             resume_payload = {
                                 "agent": "agy",
@@ -1509,12 +1511,6 @@ def main():
     agy_attention_reason = ""
     if args.agy_hook:
         if hook_event == "PreInvocation":
-            _arm_agy_pending_idle(
-                args.pane,
-                conversation_id,
-                agy_transcript_path or _default_agy_transcript_path(conversation_id, app_data_dir),
-                mode="turn",
-            )
             status = "running"
             summary = "agy running"
             message = ""
@@ -1523,6 +1519,17 @@ def main():
             # invocation and emits 1+ on subsequent tool-loop invocations in the same turn).
             if isinstance(invocation_num, int) and not isinstance(invocation_num, bool) and invocation_num > 0:
                 agy_coalesce = True
+                # Once the turn is inside its tool loop, agy fires Stop(USER_CANCELED)
+                # reliably on Esc; clear turn-mode DB polling so a concurrent agy startup
+                # stomping conversation_summaries.db cannot falsely interrupt an active turn.
+                _clear_agy_pending_idle(args.pane)
+            else:
+                _arm_agy_pending_idle(
+                    args.pane,
+                    conversation_id,
+                    agy_transcript_path or _default_agy_transcript_path(conversation_id, app_data_dir),
+                    mode="turn",
+                )
         elif hook_event == "PreToolUse":
             tool_call = hook_input.get("toolCall") if isinstance(hook_input.get("toolCall"), dict) else {}
             tool_name = str(tool_call.get("name") or "")
@@ -1545,12 +1552,7 @@ def main():
             tool_name = str(tool_call.get("name") or "")
             if tool_name != "ask_question":
                 return finish(0)
-            _arm_agy_pending_idle(
-                args.pane,
-                conversation_id,
-                agy_transcript_path or _default_agy_transcript_path(conversation_id, app_data_dir),
-                mode="turn",
-            )
+            _clear_agy_pending_idle(args.pane)
             status = "running"
             summary = "agy running"
             message = ""

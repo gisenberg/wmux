@@ -1534,12 +1534,27 @@ test("Antigravity (agy) observer reconciles Stop(fullyIdle=false) once swarm wor
     assert.equal(captured[afterPreInvocation]!.summary, "agy interrupted");
     assert.equal(captured[afterPreInvocation]!.message, undefined);
 
-    // After disarming turn mode, subsequent DB flips without a new hook emit nothing.
-    runSql("UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 1 WHERE conversation_id = ?", [rootId]);
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    // 5. Mid-turn continuation (invocationNum > 0) clears turn-mode polling so a concurrent agy
+    // startup stomping conversation_summaries.db to IDLE during a tool loop never emits interrupted.
+    fs.appendFileSync(
+      rootTranscript,
+      JSON.stringify({ step_index: 3, source: "MODEL", type: "PLANNER_RESPONSE", content: "", tool_calls: [{ name: "read_file" }] }) + "\n",
+    );
+    runSql("UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_RUNNING', not_fully_idle = 1 WHERE conversation_id = ?", [rootId]);
+    await invoke({
+      hookEventName: "PreInvocation",
+      invocationNum: 2,
+      conversationId: rootId,
+      transcriptPath: rootTranscript,
+    });
+    const afterContinuation = captured.length;
+    assert.equal(captured[afterContinuation - 1]!.status, "running");
+    assert.equal(captured[afterContinuation - 1]!.coalesce, true);
+
+    // Simulate another agy instance startup stomping conversation_summaries.db to IDLE mid-turn.
     runSql("UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0 WHERE conversation_id = ?", [rootId]);
-    await new Promise((resolve) => setTimeout(resolve, 250));
-    assert.equal(captured.length, afterPreInvocation + 1);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal(captured.length, afterContinuation, "must not falsely interrupt mid-turn when another agy stomps DB");
   } finally {
     // Clean observer state so background observer exits promptly.
     for (const file of fs.readdirSync(observerDir)) {
