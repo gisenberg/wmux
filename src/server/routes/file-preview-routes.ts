@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import {
   HttpError,
@@ -36,9 +37,12 @@ const resolveRegularFile = (rawPath: string | null): {
   name: string;
   ext: string;
 } => {
-  const trimmed = (rawPath ?? "").trim();
+  let trimmed = (rawPath ?? "").trim();
   if (!trimmed || trimmed.includes("\0")) {
     throw new HttpError(400, "invalid_file_path");
+  }
+  if (trimmed.startsWith("~/")) {
+    trimmed = path.join(os.homedir(), trimmed.slice(2));
   }
   if (!path.isAbsolute(trimmed)) {
     throw new HttpError(400, "file_path_must_be_absolute");

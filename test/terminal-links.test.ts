@@ -714,8 +714,10 @@ test("classifies local/tailnet web URLs and file:// links for the side panel wit
   const pathBuffer = makeBuffer(
     [
       { text: "Report: /home/iceparrot/reports/daily.html and /mnt/storage/sw_projects/wmux/README.md#L10-L20", cols: 120 },
-      { text: "Error at /tmp/demo/app.ts:42:5 (see https://example.com/docs/guide.html)", cols: 120 },
-      { text: "Not paths: /index.html relative/dir/file.md /a/../b/c.md", cols: 120 },
+      { text: "Error at /tmp/demo/app.ts:42:5 and /mnt/storage/sw_projects/wmux/src/PreviewSidePanel.tsx:1-40", cols: 120 },
+      { text: "See https://example.com/docs/guide.html and /tmp/demo/ok.ts:10", cols: 120 },
+      { text: "Not paths: /index.html relative/dir/file.md /a/../b/c.md 12/31.md", cols: 120 },
+      { text: "Rel: .gemini/antigravity-cli/brain/id/scratch/preview-demo.html ./README.md ~/reports/daily.html", cols: 120 },
     ],
     120,
   );
@@ -731,9 +733,42 @@ test("classifies local/tailnet web URLs and file:// links for the side panel wit
   assert.deepEqual(
     row1.map((m) => m.text),
     [
-      "https://example.com/docs/guide.html",
       "file:///tmp/demo/app.ts:42:5",
+      "file:///mnt/storage/sw_projects/wmux/src/PreviewSidePanel.tsx#L1-L40",
     ],
   );
-  assert.deepEqual(findTerminalUrlLinks(pathBuffer, 2), []);
+  assert.deepEqual(
+    parseFileTerminalLinkUrl("file:///mnt/storage/sw_projects/wmux/src/PreviewSidePanel.tsx:1-40"),
+    {
+      url: "file:///mnt/storage/sw_projects/wmux/src/PreviewSidePanel.tsx:1-40",
+      path: "/mnt/storage/sw_projects/wmux/src/PreviewSidePanel.tsx",
+      startLine: 1,
+      endLine: 40,
+    },
+  );
+  const row2 = findTerminalUrlLinks(pathBuffer, 2);
+  assert.deepEqual(
+    row2.map((m) => m.text),
+    [
+      "https://example.com/docs/guide.html",
+      "file:///tmp/demo/ok.ts:10",
+    ],
+  );
+  // Without cwd, relative paths do not match.
+  assert.deepEqual(findTerminalUrlLinks(pathBuffer, 3), []);
+  assert.deepEqual(findTerminalUrlLinks(pathBuffer, 4), []);
+
+  // With pane cwd, relative paths (including agy-shortened .gemini/... paths, ./ and ~/) resolve cleanly.
+  assert.deepEqual(
+    findTerminalUrlLinks(pathBuffer, 4, { cwd: "/home/iceparrot" }).map((m) => m.text),
+    [
+      "file:///home/iceparrot/.gemini/antigravity-cli/brain/id/scratch/preview-demo.html",
+      "file:///home/iceparrot/README.md",
+      "file:///home/iceparrot/reports/daily.html",
+    ],
+  );
+  assert.deepEqual(
+    findTerminalUrlLinks(pathBuffer, 3, { cwd: "/home/iceparrot" }).map((m) => m.text),
+    ["file:///home/iceparrot/relative/dir/file.md"],
+  );
 });

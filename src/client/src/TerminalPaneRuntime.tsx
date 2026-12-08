@@ -206,6 +206,7 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
   const shellCursorPlacementRef = useRef(false);
   const onActivateRef = useRef(onActivate);
   const onOpenLinkRef = useRef(onOpenLink);
+  const paneCwdRef = useRef(pane.cwd);
   const activeRef = useRef(active);
   const focusSignalRef = useRef(focusSignal);
   const appliedFocusSignalRef = useRef(0);
@@ -250,6 +251,10 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
   useEffect(() => {
     onOpenLinkRef.current = onOpenLink;
   }, [onOpenLink]);
+
+  useEffect(() => {
+    paneCwdRef.current = pane.cwd;
+  }, [pane.cwd]);
 
   useEffect(() => {
     tuiFrameRateRef.current = tuiFrameRate;
@@ -1300,6 +1305,7 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
             term as unknown as TerminalWithLinkSurface,
             touch.clientX,
             touch.clientY,
+            { getCwd: () => paneCwdRef.current },
           );
           if (url) {
             pendingTouchLinkTap = { url, x: touch.clientX, y: touch.clientY, at: Date.now() };
@@ -1332,6 +1338,7 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
             term as unknown as TerminalWithLinkSurface,
             event.clientX,
             event.clientY,
+            { getCwd: () => paneCwdRef.current },
           );
           if (!url) return;
           event.preventDefault();
@@ -1347,10 +1354,14 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
         touchHostShell.addEventListener("click", terminalLinkClickListener, { capture: true });
       }
       term.open(containerRef.current);
-      installWrappedUrlLinkProvider(term, (url) => {
-        if (onOpenLinkRef.current?.(url)) return;
-        openTerminalLinkUrl(url);
-      });
+      installWrappedUrlLinkProvider(
+        term,
+        (url) => {
+          if (onOpenLinkRef.current?.(url)) return;
+          openTerminalLinkUrl(url);
+        },
+        { getCwd: () => paneCwdRef.current },
+      );
       rendererDevicePixelRatio = terminalRendererDevicePixelRatio(window.devicePixelRatio);
       term.setDevicePixelRatio(rendererDevicePixelRatio);
       if (predictionCanvasRef.current) {

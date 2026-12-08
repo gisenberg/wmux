@@ -112,8 +112,13 @@ const URL_REGEX =
   /(?<![a-z0-9_+-])(?:(?:mailto:|tel:|magnet:|news:)|([a-z][a-z0-9+.-]{1,31}):\/\/)[\w\-.~:\/?#@!$&*+,;=%()]+/gi;
 const LOCAL_FILE_EXT_PATTERN =
   "md|markdown|mdx|html|htm|txt|log|json|jsonl|yaml|yml|toml|ini|conf|cfg|csv|tsv|xml|svg|png|jpe?g|gif|webp|avif|bmp|ico|pdf|tsx?|jsx?|mjs|cjs|py|sh|bash|zsh|css|scss|rs|go|c|h|cpp|hpp|java|rb|sql|diff|patch|service|timer";
+const LOCAL_FILE_ANCHOR_PATTERN = "(?::(\\d+)(?:-(\\d+)|:(\\d+))?|#(L?\\d+(?:-L?\\d+)?))?";
 const LOCAL_FILE_PATH_REGEX = new RegExp(
-  `(?<![a-zA-Z0-9_./:-])(\\/(?:[A-Za-z0-9._@+-]+\\/)+[A-Za-z0-9._@+-]+\\.(?:${LOCAL_FILE_EXT_PATTERN}))(?::(\\d+)(?::(\\d+))?|#(L?\\d+(?:-L?\\d+)?))?(?![A-Za-z0-9_./:-])`,
+  `(?<![a-zA-Z0-9_./:~-])(\\/(?:[A-Za-z0-9._@+-]+\\/)+[A-Za-z0-9._@+-]+\\.(?:${LOCAL_FILE_EXT_PATTERN}))${LOCAL_FILE_ANCHOR_PATTERN}(?![A-Za-z0-9_./:-])`,
+  "gi",
+);
+const RELATIVE_FILE_PATH_REGEX = new RegExp(
+  `(?<![a-zA-Z0-9_./:~-])((?:~\\/|\\.\\/|(?![0-9]+\\/)[A-Za-z0-9._@+-]+\\/)(?:[A-Za-z0-9._@+-]+\\/)*[A-Za-z0-9._@+-]+\\.(?:${LOCAL_FILE_EXT_PATTERN}))${LOCAL_FILE_ANCHOR_PATTERN}(?![A-Za-z0-9_./:-])`,
   "gi",
 );
 const URL_CONT_REGEX = /^[\w\-.~:\/?#@!$&*+,;=%()]+/;
@@ -306,9 +311,48 @@ const isPositionInsideRange = (
   return true;
 };
 
+export interface TerminalLinkLookupOptions {
+  cwd?: string;
+  getCwd?: () => string | undefined;
+}
+
+const resolveLookupCwd = (options?: TerminalLinkLookupOptions): string | undefined => {
+  const raw = (options?.getCwd ? options.getCwd() : options?.cwd)?.trim();
+  if (!raw || !raw.startsWith("/")) return undefined;
+  return raw.replace(/\/+$/, "") || "/";
+};
+
+const inferHomeDirFromCwd = (cwd: string): string | undefined => {
+  const match = /^(\/(?:home|Users)\/[^/]+)(?:\/|$)/.exec(cwd);
+  return match?.[1];
+};
+
+const encodeLocalPathToFileUrl = (
+  absolutePath: string,
+  colonLine?: string,
+  colonEnd?: string,
+  colonCol?: string,
+  hashAnchor?: string,
+): string => {
+  const encodedPath = absolutePath
+    .split("/")
+    .map((segment) => encodeURIComponent(segment))
+    .join("/");
+  let fileUrl = `file://${encodedPath}`;
+  if (hashAnchor) {
+    fileUrl += `#${hashAnchor}`;
+  } else if (colonLine && colonEnd) {
+    fileUrl += `#L${colonLine}-L${colonEnd}`;
+  } else if (colonLine) {
+    fileUrl += colonCol ? `:${colonLine}:${colonCol}` : `:${colonLine}`;
+  }
+  return fileUrl;
+};
+
 export const findTerminalUrlLinks = (
   buffer: TerminalLinkBuffer,
   targetRow: number,
+  options?: TerminalLinkLookupOptions,
 ): TerminalUrlLinkMatch[] => {
   const rowCache = new Map<number, RowGeometry | null>();
   const getRow = (row: number): RowGeometry | null => {
@@ -485,46 +529,91 @@ export const findTerminalUrlLinks = (
       match = URL_REGEX.exec(scanSlice);
     }
 
-    // Also detect standalone absolute POSIX file paths (e.g. /path/to/report.html,
-    // /path/to/notes.md#L10-L20, /path/to/app.ts:42:5) when not overlapping a URL.
+    // Also detect standalone POSIX file paths (absolute /path/to/file.ext, or
+    // relative ./file.md / dir/file.html / ~/file.md when pane cwd is known)
+    // with optional :line, :line:col, :start-end, or #Lstart-Lend anchors.
     if (row === targetRow) {
+      const pushPathMatch = (
+        filePath: string,
+        startCol: number,
+        endCol: number,
+        colonLine?: string,
+        colonEnd?: string,
+        colonCol?: string,
+        hashAnchor?: string,
+      ) => {
+        const overlapsExisting = found.some(
+          (existing) =>
+            isPositionInsideRange(startCol, row, existing.range) ||
+            isPositionInsideRange(endCol, row, existing.range) ||
+            (existing.range.start.y === row &&
+              existing.range.end.y === row &&
+              existing.range.start.x >= startCol &&
+              existing.range.end.x <= endCol),
+        );
+        if (overlapsExisting || filePath.includes("/../") || filePath.endsWith("/..")) return;
+        const fileUrl = encodeLocalPathToFileUrl(filePath, colonLine, colonEnd, colonCol, hashAnchor);
+        if (isSidePanelFileLinkUrl(fileUrl)) {
+          found.push({
+            text: fileUrl,
+            range: {
+              start: { x: startCol, y: row },
+              end: { x: endCol, y: row },
+            },
+          });
+        }
+      };
+
       LOCAL_FILE_PATH_REGEX.lastIndex = 0;
       let pathMatch = LOCAL_FILE_PATH_REGEX.exec(scanSlice);
       while (pathMatch !== null) {
         const rawMatch = pathMatch[0];
         const filePath = pathMatch[1];
-        const colonLine = pathMatch[2];
-        const colonCol = pathMatch[3];
-        const hashAnchor = pathMatch[4];
-        const startCol = scanStart + pathMatch.index;
-        const endCol = startCol + rawMatch.length - 1;
-        const overlapsExisting = found.some(
-          (existing) =>
-            isPositionInsideRange(startCol, row, existing.range) ||
-            isPositionInsideRange(endCol, row, existing.range),
-        );
-        if (!overlapsExisting && filePath && !filePath.includes("/../") && !filePath.endsWith("/..")) {
-          const encodedPath = filePath
-            .split("/")
-            .map((segment) => encodeURIComponent(segment))
-            .join("/");
-          let fileUrl = `file://${encodedPath}`;
-          if (hashAnchor) {
-            fileUrl += `#${hashAnchor}`;
-          } else if (colonLine) {
-            fileUrl += colonCol ? `:${colonLine}:${colonCol}` : `:${colonLine}`;
-          }
-          if (isSidePanelFileLinkUrl(fileUrl)) {
-            found.push({
-              text: fileUrl,
-              range: {
-                start: { x: startCol, y: row },
-                end: { x: endCol, y: row },
-              },
-            });
-          }
+        if (filePath) {
+          pushPathMatch(
+            filePath,
+            scanStart + pathMatch.index,
+            scanStart + pathMatch.index + rawMatch.length - 1,
+            pathMatch[2],
+            pathMatch[3],
+            pathMatch[4],
+            pathMatch[5],
+          );
         }
         pathMatch = LOCAL_FILE_PATH_REGEX.exec(scanSlice);
+      }
+
+      const cwd = resolveLookupCwd(options);
+      if (cwd) {
+        const homeDir = inferHomeDirFromCwd(cwd);
+        RELATIVE_FILE_PATH_REGEX.lastIndex = 0;
+        let relMatch = RELATIVE_FILE_PATH_REGEX.exec(scanSlice);
+        while (relMatch !== null) {
+          const rawMatch = relMatch[0];
+          const relPath = relMatch[1];
+          if (relPath && !relPath.includes("/../") && !relPath.startsWith("../")) {
+            let resolved: string | null = null;
+            if (relPath.startsWith("~/")) {
+              if (homeDir) resolved = `${homeDir}/${relPath.slice(2)}`;
+            } else if (relPath.startsWith("./")) {
+              resolved = cwd === "/" ? `/${relPath.slice(2)}` : `${cwd}/${relPath.slice(2)}`;
+            } else {
+              resolved = cwd === "/" ? `/${relPath}` : `${cwd}/${relPath}`;
+            }
+            if (resolved) {
+              pushPathMatch(
+                resolved,
+                scanStart + relMatch.index,
+                scanStart + relMatch.index + rawMatch.length - 1,
+                relMatch[2],
+                relMatch[3],
+                relMatch[4],
+                relMatch[5],
+              );
+            }
+          }
+          relMatch = RELATIVE_FILE_PATH_REGEX.exec(scanSlice);
+        }
       }
     }
   }
@@ -552,6 +641,7 @@ export interface ParsedFileTerminalLink {
 }
 
 const FILE_HASH_LINE_RE = /^#L?(\d+)(?:-L?(\d+))?$/i;
+const FILE_PATH_LINE_RANGE_RE = /^(.*):(\d+)-(\d+)$/;
 const FILE_PATH_LINE_COL_RE = /^(.*):(\d+):(\d+)$/;
 const FILE_PATH_LINE_RE = /^(.*):(\d+)$/;
 
@@ -598,8 +688,17 @@ export const parseFileTerminalLinkUrl = (url: string): ParsedFileTerminalLink | 
   }
 
   if (startLine === undefined) {
-    const lineColMatch = FILE_PATH_LINE_COL_RE.exec(decodedPath);
-    if (lineColMatch && lineColMatch[1] && lineColMatch[1].startsWith("/")) {
+    const lineRangeMatch = FILE_PATH_LINE_RANGE_RE.exec(decodedPath);
+    const lineColMatch = !lineRangeMatch ? FILE_PATH_LINE_COL_RE.exec(decodedPath) : null;
+    if (lineRangeMatch && lineRangeMatch[1] && lineRangeMatch[1].startsWith("/")) {
+      const parsedStart = parsePositiveInt(lineRangeMatch[2]);
+      const parsedEnd = parsePositiveInt(lineRangeMatch[3]);
+      if (parsedStart !== undefined && parsedEnd !== undefined) {
+        decodedPath = lineRangeMatch[1];
+        startLine = Math.min(parsedStart, parsedEnd);
+        endLine = Math.max(parsedStart, parsedEnd);
+      }
+    } else if (lineColMatch && lineColMatch[1] && lineColMatch[1].startsWith("/")) {
       const parsedLine = parsePositiveInt(lineColMatch[2]);
       const parsedCol = parsePositiveInt(lineColMatch[3]);
       if (parsedLine !== undefined && parsedCol !== undefined) {
@@ -780,6 +879,7 @@ export const findTerminalLinkAtCell = (
   term: TerminalWithLinkSurface,
   col: number,
   bufferRow: number,
+  options?: TerminalLinkLookupOptions,
 ): string | null => {
   const buffer = term.buffer?.active;
   if (!buffer || col < 0 || bufferRow < 0 || bufferRow >= buffer.length) return null;
@@ -798,7 +898,7 @@ export const findTerminalLinkAtCell = (
     if (uri && isClickableTerminalLinkUrl(uri)) return uri.trim();
   }
 
-  const matches = findTerminalUrlLinks(buffer, bufferRow);
+  const matches = findTerminalUrlLinks(buffer, bufferRow, options);
   const hit = matches.find((match) => isPositionInsideRange(col, bufferRow, match.range));
   return hit && isClickableTerminalLinkUrl(hit.text) ? hit.text : null;
 };
@@ -807,6 +907,7 @@ export const findTerminalLinkAtClientPoint = (
   term: TerminalWithLinkSurface,
   clientX: number,
   clientY: number,
+  options?: TerminalLinkLookupOptions,
 ): string | null => {
   const canvas = term.canvas;
   const renderer = term.renderer;
@@ -837,7 +938,7 @@ export const findTerminalLinkAtClientPoint = (
   const rawViewportY = typeof term.getViewportY === "function" ? term.getViewportY() : (term.viewportY ?? 0);
   const viewportY = scrollbackLen > 0 ? Math.max(0, Math.floor(rawViewportY)) : 0;
   const bufferRow = scrollbackLen + viewportRow - viewportY;
-  return findTerminalLinkAtCell(term, col, bufferRow);
+  return findTerminalLinkAtCell(term, col, bufferRow, options);
 };
 
 export const isTouchLinkTapMatch = (
@@ -857,6 +958,7 @@ export const createWrappedUrlLinkProvider = (
   openUrl: (url: string) => void = (url) => {
     openTerminalLinkUrl(url);
   },
+  options?: TerminalLinkLookupOptions,
 ): ILinkProvider => ({
   provideLinks(y: number, callback: (links: ILink[] | undefined) => void) {
     const buffer = term.buffer?.active;
@@ -864,7 +966,7 @@ export const createWrappedUrlLinkProvider = (
       callback(undefined);
       return;
     }
-    const matches = findTerminalUrlLinks(buffer, y);
+    const matches = findTerminalUrlLinks(buffer, y, options);
     if (matches.length === 0) {
       callback(undefined);
       return;
@@ -914,10 +1016,11 @@ export const invalidateTerminalLinkCache = (term: Terminal): void => {
 export const installWrappedUrlLinkProvider = (
   term: Terminal,
   openUrl?: (url: string) => void,
+  options?: TerminalLinkLookupOptions,
 ): void => {
   const internalTerm = term as unknown as TerminalWithLinkDetector;
   guardAlternateScreenScrollback(internalTerm);
-  const provider = createWrappedUrlLinkProvider(internalTerm, openUrl);
+  const provider = createWrappedUrlLinkProvider(internalTerm, openUrl, options);
   const detector = internalTerm.linkDetector;
   if (detector && Array.isArray(detector.providers)) {
     const builtInIndex = detector.providers.findIndex(isBuiltInUrlRegexProvider);
