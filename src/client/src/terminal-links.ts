@@ -87,10 +87,27 @@ export interface PendingTouchLinkTap {
   at: number;
 }
 
+const BLOCKED_URL_SCHEMES = new Set([
+  "javascript",
+  "vbscript",
+  "data",
+  "blob",
+  "file",
+  "about",
+  "chrome",
+  "chrome-extension",
+  "moz-extension",
+  "edge",
+  "safari-extension",
+  "view-source",
+  "filesystem",
+  "ws",
+  "wss",
+]);
 const URL_SCHEME_PREFIX =
-  /^(?:https?:\/\/|mailto:|ftp:\/\/|ssh:\/\/|git:\/\/|tel:|magnet:|gemini:\/\/|gopher:\/\/|news:)/i;
+  /^(?:(?:mailto:|tel:|magnet:|news:)|([a-z][a-z0-9+.-]{1,31}):\/\/)/i;
 const URL_REGEX =
-  /(?:https?:\/\/|mailto:|ftp:\/\/|ssh:\/\/|git:\/\/|tel:|magnet:|gemini:\/\/|gopher:\/\/|news:)[\w\-.~:\/?#@!$&*+,;=%()]+/gi;
+  /(?<![a-z0-9_+-])(?:(?:mailto:|tel:|magnet:|news:)|([a-z][a-z0-9+.-]{1,31}):\/\/)[\w\-.~:\/?#@!$&*+,;=%()]+/gi;
 const URL_CONT_REGEX = /^[\w\-.~:\/?#@!$&*+,;=%()]+/;
 const TRAILING_PUNCTUATION = /[.,;!?\]]+$/;
 const URL_SYNTAX_CHAR = /[/?&=+%_~#@:0-9-]/;
@@ -318,6 +335,11 @@ export const findTerminalUrlLinks = (
 
     let match = URL_REGEX.exec(scanSlice);
     while (match !== null) {
+      const hierarchicalScheme = match[1]?.toLowerCase();
+      if (hierarchicalScheme && BLOCKED_URL_SCHEMES.has(hierarchicalScheme)) {
+        match = URL_REGEX.exec(scanSlice);
+        continue;
+      }
       const matchStartCol = scanStart + match.index;
       const matchEndCol = matchStartCol + match[0].length - 1;
 
@@ -457,19 +479,72 @@ export const findTerminalUrlLinks = (
   );
 };
 
-export const isSafeTerminalLinkUrl = (url: string): boolean =>
-  URL_SCHEME_PREFIX.test(url.trim());
+export const isSafeTerminalLinkUrl = (url: string): boolean => {
+  const trimmed = url.trim();
+  const match = URL_SCHEME_PREFIX.exec(trimmed);
+  if (!match) return false;
+  const hierarchicalScheme = match[1]?.toLowerCase();
+  if (hierarchicalScheme && BLOCKED_URL_SCHEMES.has(hierarchicalScheme)) return false;
+  return true;
+};
+
+export const isWebTerminalLinkUrl = (url: string): boolean =>
+  /^https?:\/\//i.test(url.trim());
+
+const EXTERNAL_PROTOCOL_IFRAME_CLEANUP_MS = 1_500;
+
+const dispatchExternalProtocolUrl = (url: string): boolean => {
+  if (typeof document === "undefined" || typeof document.createElement !== "function") {
+    return false;
+  }
+  const body = document.body;
+  if (body && typeof body.appendChild === "function") {
+    const iframe = document.createElement("iframe");
+    iframe.style.display = "none";
+    iframe.setAttribute("aria-hidden", "true");
+    iframe.src = url;
+    body.appendChild(iframe);
+    const cleanup = () => {
+      if (typeof iframe.remove === "function") iframe.remove();
+      else iframe.parentNode?.removeChild?.(iframe);
+    };
+    if (typeof setTimeout === "function") {
+      setTimeout(cleanup, EXTERNAL_PROTOCOL_IFRAME_CLEANUP_MS);
+    } else {
+      cleanup();
+    }
+    return true;
+  }
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.rel = "noopener noreferrer";
+  anchor.click();
+  return true;
+};
 
 export const openTerminalLinkUrl = (
   url: string,
   openWindow?: (url?: string | URL, target?: string, features?: string) => Window | null,
+  openExternal?: (url: string) => void,
 ): boolean => {
   const trimmed = url.trim();
   if (!isSafeTerminalLinkUrl(trimmed)) return false;
-  const opener = openWindow ?? (typeof window !== "undefined" ? window.open.bind(window) : undefined);
-  if (!opener) return false;
-  opener(trimmed, "_blank", "noopener,noreferrer");
-  return true;
+  if (isWebTerminalLinkUrl(trimmed)) {
+    const opener = openWindow ?? (typeof window !== "undefined" ? window.open.bind(window) : undefined);
+    if (!opener) return false;
+    opener(trimmed, "_blank", "noopener,noreferrer");
+    return true;
+  }
+  if (openExternal) {
+    openExternal(trimmed);
+    return true;
+  }
+  if (dispatchExternalProtocolUrl(trimmed)) return true;
+  if (openWindow) {
+    openWindow(trimmed, "_self");
+    return true;
+  }
+  return false;
 };
 
 export const findTerminalLinkAtCell = (

@@ -7,6 +7,7 @@ import {
   installWrappedUrlLinkProvider,
   isSafeTerminalLinkUrl,
   isTouchLinkTapMatch,
+  isWebTerminalLinkUrl,
   openTerminalLinkUrl,
   type TerminalLinkBuffer,
   type TerminalLinkCell,
@@ -415,4 +416,142 @@ test("isTouchLinkTapMatch enforces time and proximity bounds", () => {
   assert.equal(isTouchLinkTapMatch(pending, 140, 200, 1_100), false);
   assert.equal(isTouchLinkTapMatch(pending, 105, 205, 2_000), false);
   assert.equal(isTouchLinkTapMatch(null, 105, 205, 1_100), false);
+});
+
+test("detects and opens custom desktop protocol links while blocking unsafe schemes", () => {
+  const customUrl = "bambustudio://local?path=h3c-color-benchy%2F3MF%2FH3C_Realistic_Color_Benchy.3mf";
+  const buffer = makeBuffer([
+    { text: `Open in slicer: ${customUrl}`, cols: 120 },
+    { text: "Blocked: file:///etc/passwd ws://127.0.0.1:3478/ws javascript://alert(1)", cols: 120 },
+    { text: "Not links: foo:bar localhost:3478 std::vector", cols: 120 },
+  ], 120);
+
+  const customMatches = findTerminalUrlLinks(buffer, 0);
+  assert.equal(customMatches.length, 1);
+  assert.equal(customMatches[0]!.text, customUrl);
+  assert.equal(customMatches[0]!.range.start.x, "Open in slicer: ".length);
+  assert.equal(customMatches[0]!.range.end.x, "Open in slicer: ".length + customUrl.length - 1);
+
+  // Blocked schemes and non-hierarchical colon text must not produce links.
+  assert.deepEqual(findTerminalUrlLinks(buffer, 1), []);
+  assert.deepEqual(findTerminalUrlLinks(buffer, 2), []);
+
+  assert.equal(isSafeTerminalLinkUrl(customUrl), true);
+  assert.equal(isSafeTerminalLinkUrl("vscode://file/mnt/storage/app.ts:10"), true);
+  assert.equal(isSafeTerminalLinkUrl("mailto:user@example.com"), true);
+  assert.equal(isSafeTerminalLinkUrl("file:///etc/passwd"), false);
+  assert.equal(isSafeTerminalLinkUrl("javascript://alert(1)"), false);
+  assert.equal(isSafeTerminalLinkUrl("data:text/html,hi"), false);
+  assert.equal(isSafeTerminalLinkUrl("blob:https://example.com/id"), false);
+  assert.equal(isSafeTerminalLinkUrl("ws://127.0.0.1:3478/ws"), false);
+  assert.equal(isSafeTerminalLinkUrl("wss://example.com/ws"), false);
+
+  assert.equal(isWebTerminalLinkUrl("https://example.com/ok"), true);
+  assert.equal(isWebTerminalLinkUrl("http://example.com/ok"), true);
+  assert.equal(isWebTerminalLinkUrl(customUrl), false);
+  assert.equal(isWebTerminalLinkUrl("mailto:user@example.com"), false);
+
+  const openedWindows: Array<[string | URL | undefined, string | undefined, string | undefined]> = [];
+  const openedExternal: string[] = [];
+  assert.equal(
+    openTerminalLinkUrl(
+      "https://example.com/ok",
+      (u, t, f) => {
+        openedWindows.push([u, t, f]);
+        return null;
+      },
+      (u) => {
+        openedExternal.push(u);
+      },
+    ),
+    true,
+  );
+  assert.equal(
+    openTerminalLinkUrl(
+      customUrl,
+      (u, t, f) => {
+        openedWindows.push([u, t, f]);
+        return null;
+      },
+      (u) => {
+        openedExternal.push(u);
+      },
+    ),
+    true,
+  );
+  assert.deepEqual(openedWindows, [["https://example.com/ok", "_blank", "noopener,noreferrer"]]);
+  assert.deepEqual(openedExternal, [customUrl]);
+
+  // Verify default DOM dispatch for external protocols uses a hidden iframe (no _blank tab) and cleans it up.
+  const originalDocument = (globalThis as { document?: unknown }).document;
+  const originalSetTimeout = globalThis.setTimeout;
+  const scheduled: Array<() => void> = [];
+  const appended: Array<{ src: string; display: string; ariaHidden: string | null; removed: boolean }> = [];
+  const clickedAnchors: Array<{ href: string; target?: string; rel: string }> = [];
+  try {
+    (globalThis as { setTimeout: typeof setTimeout }).setTimeout = ((fn: () => void) => {
+      scheduled.push(fn);
+      return 0 as unknown as ReturnType<typeof setTimeout>;
+    }) as typeof setTimeout;
+
+    (globalThis as { document?: unknown }).document = {
+      body: {
+        appendChild: (node: { src: string; style: { display: string }; attrs: Record<string, string>; removed: boolean }) => {
+          appended.push({
+            src: node.src,
+            display: node.style.display,
+            ariaHidden: node.attrs["aria-hidden"] ?? null,
+            removed: node.removed,
+          });
+        },
+      },
+      createElement: (tag: string) => {
+        if (tag === "iframe") {
+          const el = {
+            src: "",
+            style: { display: "" },
+            attrs: {} as Record<string, string>,
+            removed: false,
+            setAttribute(name: string, value: string) {
+              this.attrs[name] = value;
+            },
+            remove() {
+              this.removed = true;
+              if (appended.length > 0) appended[appended.length - 1]!.removed = true;
+            },
+          };
+          return el;
+        }
+        return {
+          href: "",
+          rel: "",
+          click() {
+            clickedAnchors.push({ href: this.href, rel: this.rel });
+          },
+        };
+      },
+    };
+
+    const windowCalls: unknown[] = [];
+    assert.equal(
+      openTerminalLinkUrl(customUrl, (...args) => {
+        windowCalls.push(args);
+        return null;
+      }),
+      true,
+    );
+    assert.deepEqual(windowCalls, []);
+    assert.deepEqual(appended, [{ src: customUrl, display: "none", ariaHidden: "true", removed: false }]);
+    assert.equal(scheduled.length, 1);
+    scheduled[0]!();
+    assert.equal(appended[0]!.removed, true);
+
+    // Fallback when document.body is unavailable: non-_blank anchor click.
+    ((globalThis as { document: { body: unknown } }).document).body = null;
+    assert.equal(openTerminalLinkUrl("mailto:user@example.com"), true);
+    assert.deepEqual(clickedAnchors, [{ href: "mailto:user@example.com", rel: "noopener noreferrer" }]);
+  } finally {
+    (globalThis as { document?: unknown }).document = originalDocument;
+    (globalThis as { setTimeout: typeof setTimeout }).setTimeout = originalSetTimeout;
+  }
 });
