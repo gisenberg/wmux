@@ -217,7 +217,7 @@ _TITLE_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _MAX_TITLE_UTF16_LENGTH = 4096
 _AGY_OBSERVER_TERMINAL_HTTP = frozenset({400, 401, 403, 404, 409})
 _AGY_OBSERVER_MAX_LIFETIME_MS = 24 * 60 * 60 * 1000
-_AGY_OBSERVER_VERSION = 3
+_AGY_OBSERVER_VERSION = 4
 
 
 def is_valid_exact_title(value):
@@ -725,11 +725,49 @@ def _agy_observer_paths(pane_id):
     return (
         os.path.join(directory, f"{digest}.json"),
         os.path.join(directory, f"{digest}.lock"),
-        os.path.join(directory, f"{digest}.idle.json"),
+        os.path.join(directory, f"{digest}.idle"),
     )
 
 
-def _arm_agy_pending_idle(pane_id, conversation_id, transcript_path=""):
+def _agy_transcript_ended_without_reply(transcript_path):
+    if not transcript_path:
+        return False
+    try:
+        st = os.lstat(transcript_path)
+        if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+            return False
+        size = st.st_size
+        with open(transcript_path, "r", encoding="utf-8", errors="replace") as handle:
+            if size > 131_072:
+                handle.seek(size - 131_072)
+                handle.readline()
+            raw = handle.read()
+    except OSError:
+        return False
+    seen_user_input = False
+    has_reply_after_user_input = False
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        entry_type = str(entry.get("type") or "")
+        entry_source = str(entry.get("source") or "")
+        if entry_type == "USER_INPUT" and entry_source == "USER_EXPLICIT":
+            seen_user_input = True
+            has_reply_after_user_input = False
+        elif entry_type == "PLANNER_RESPONSE" and entry_source == "MODEL":
+            if clean_message(entry.get("content") or ""):
+                has_reply_after_user_input = True
+    return seen_user_input and not has_reply_after_user_input
+
+
+def _arm_agy_pending_idle(pane_id, conversation_id, transcript_path="", mode="swarm"):
     if not (pane_id and conversation_id and _AGY_CONVERSATION_ID_RE.fullmatch(conversation_id)):
         return False
     try:
@@ -738,6 +776,7 @@ def _arm_agy_pending_idle(pane_id, conversation_id, transcript_path=""):
             "conversationId": conversation_id,
             "transcriptPath": transcript_path or "",
             "token": uuid.uuid4().hex,
+            "mode": mode if mode in ("turn", "swarm") else "swarm",
             "state": "running",
             "armedAt": time.time(),
         })
@@ -925,25 +964,44 @@ def run_agy_name_observer(data):
                                     str(fresh_idle.get("transcriptPath") or "").strip()
                                     or _default_agy_transcript_path(conversation_id, app_data_dir)
                                 )
-                                _t_title, t_summary, t_message = transcript_summary(transcript_path)
-                                completion_payload = {
-                                    "agent": "agy",
-                                    "title": "",
-                                    "summary": clean_text(t_summary or "agy completed", 500),
-                                    "body": "",
-                                    "status": "completed",
-                                    "paneId": pane_id,
-                                    "workspaceId": workspace_id,
-                                    "tabId": tab_id,
-                                }
-                                if t_message:
-                                    completion_payload["message"] = t_message
+                                idle_mode = str(fresh_idle.get("mode") or "swarm")
+                                if idle_mode == "turn" and _agy_transcript_ended_without_reply(transcript_path):
+                                    reconcile_payload = {
+                                        "agent": "agy",
+                                        "title": "",
+                                        "summary": "agy interrupted",
+                                        "body": "",
+                                        "status": "interrupted",
+                                        "paneId": pane_id,
+                                        "workspaceId": workspace_id,
+                                        "tabId": tab_id,
+                                    }
+                                else:
+                                    _t_title, t_summary, t_message = transcript_summary(transcript_path)
+                                    reconcile_payload = {
+                                        "agent": "agy",
+                                        "title": "",
+                                        "summary": clean_text(t_summary or "agy completed", 500),
+                                        "body": "",
+                                        "status": "completed",
+                                        "paneId": pane_id,
+                                        "workspaceId": workspace_id,
+                                        "tabId": tab_id,
+                                    }
+                                    if t_message:
+                                        reconcile_payload["message"] = t_message
                                 target_url = explicit_url or _wmux_url()
                                 try:
-                                    post_json(target_url, completion_payload)
-                                    _update_agy_pending_idle_state(pane_id, token, "completed")
+                                    post_json(target_url, reconcile_payload)
+                                    if idle_mode == "swarm":
+                                        _update_agy_pending_idle_state(pane_id, token, "completed")
+                                        idle_state = "completed"
+                                    else:
+                                        _clear_agy_pending_idle(pane_id, expected_token=token)
+                                        idle_token = None
+                                        idle_armed = False
+                                        idle_state = ""
                                     idle_since = None
-                                    idle_state = "completed"
                                 except urllib.error.HTTPError as error:
                                     if error.code in _AGY_OBSERVER_TERMINAL_HTTP:
                                         _clear_agy_pending_idle(pane_id, expected_token=token)
@@ -1451,7 +1509,12 @@ def main():
     agy_attention_reason = ""
     if args.agy_hook:
         if hook_event == "PreInvocation":
-            _clear_agy_pending_idle(args.pane)
+            _arm_agy_pending_idle(
+                args.pane,
+                conversation_id,
+                agy_transcript_path or _default_agy_transcript_path(conversation_id, app_data_dir),
+                mode="turn",
+            )
             status = "running"
             summary = "agy running"
             message = ""
@@ -1482,7 +1545,12 @@ def main():
             tool_name = str(tool_call.get("name") or "")
             if tool_name != "ask_question":
                 return finish(0)
-            _clear_agy_pending_idle(args.pane)
+            _arm_agy_pending_idle(
+                args.pane,
+                conversation_id,
+                agy_transcript_path or _default_agy_transcript_path(conversation_id, app_data_dir),
+                mode="turn",
+            )
             status = "running"
             summary = "agy running"
             message = ""
@@ -1505,6 +1573,7 @@ def main():
                     args.pane,
                     conversation_id,
                     agy_transcript_path or _default_agy_transcript_path(conversation_id, app_data_dir),
+                    mode="swarm",
                 )
                 status = "running"
                 summary = "agy running"

@@ -1507,7 +1507,14 @@ test("Antigravity (agy) observer reconciles Stop(fullyIdle=false) once swarm wor
     await waitForCount(4, "observer should emit completed again after resumed worker goes idle");
     assert.equal(captured[3]!.status, "completed");
 
-    // 4. Coordinator PreInvocation clears pending idle watching; subsequent DB transitions emit no observer events.
+    // 4. Coordinator PreInvocation replaces swarm watching with turn-level dropped-Stop recovery:
+    // while DB is RUNNING no observer event fires; if the user presses Esc and agy drops the Stop
+    // hook (DB returns IDLE with no reply after USER_INPUT), observer emits interrupted and disarms.
+    runSql("UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_RUNNING', not_fully_idle = 1 WHERE conversation_id = ?", [rootId]);
+    fs.appendFileSync(
+      rootTranscript,
+      JSON.stringify({ step_index: 2, source: "USER_EXPLICIT", type: "USER_INPUT", content: "wrong window prompt" }) + "\n",
+    );
     await invoke({
       hookEventName: "PreInvocation",
       conversationId: rootId,
@@ -1516,12 +1523,23 @@ test("Antigravity (agy) observer reconciles Stop(fullyIdle=false) once swarm wor
     const afterPreInvocation = captured.length;
     assert.equal(captured[afterPreInvocation - 1]!.status, "running");
 
-    // Flip DB busy then idle after PreInvocation cleared pending idle; observer must NOT emit extra events.
-    runSql("UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 1 WHERE conversation_id = ?", [rootId]);
-    await new Promise((resolve) => setTimeout(resolve, 150));
-    runSql("UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0 WHERE conversation_id = ?", [rootId]);
-    await new Promise((resolve) => setTimeout(resolve, 300));
+    // While DB stays RUNNING, observer must stay quiet.
+    await new Promise((resolve) => setTimeout(resolve, 250));
     assert.equal(captured.length, afterPreInvocation);
+
+    // User presses Esc and agy drops Stop: DB transitions to IDLE with not_fully_idle=0.
+    runSql("UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0 WHERE conversation_id = ?", [rootId]);
+    await waitForCount(afterPreInvocation + 1, "observer should emit interrupted when Esc drops Stop after PreInvocation");
+    assert.equal(captured[afterPreInvocation]!.status, "interrupted");
+    assert.equal(captured[afterPreInvocation]!.summary, "agy interrupted");
+    assert.equal(captured[afterPreInvocation]!.message, undefined);
+
+    // After disarming turn mode, subsequent DB flips without a new hook emit nothing.
+    runSql("UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 1 WHERE conversation_id = ?", [rootId]);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    runSql("UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0 WHERE conversation_id = ?", [rootId]);
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    assert.equal(captured.length, afterPreInvocation + 1);
   } finally {
     // Clean observer state so background observer exits promptly.
     for (const file of fs.readdirSync(observerDir)) {
