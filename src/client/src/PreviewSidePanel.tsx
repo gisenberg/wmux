@@ -821,6 +821,34 @@ export const PreviewSidePanel = memo(function PreviewSidePanel({
   );
   const [wrapLines, setWrapLines] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [headerContextMenu, setHeaderContextMenu] = useState<{ x: number; y: number } | null>(null);
+
+  useEffect(() => {
+    if (!headerContextMenu) return;
+    const handlePointerDown = (event: PointerEvent) => {
+      if (event.target instanceof Element && event.target.closest(".terminal-link-context-menu")) {
+        return;
+      }
+      setHeaderContextMenu(null);
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setHeaderContextMenu(null);
+      }
+    };
+    const closeMenu = () => setHeaderContextMenu(null);
+    document.addEventListener("pointerdown", handlePointerDown, true);
+    document.addEventListener("keydown", handleKeyDown, true);
+    window.addEventListener("blur", closeMenu);
+    window.addEventListener("resize", closeMenu);
+    return () => {
+      document.removeEventListener("pointerdown", handlePointerDown, true);
+      document.removeEventListener("keydown", handleKeyDown, true);
+      window.removeEventListener("blur", closeMenu);
+      window.removeEventListener("resize", closeMenu);
+    };
+  }, [headerContextMenu]);
 
   const entryPath = entry.kind === "file" ? entry.path : "";
   const entryStartLine = entry.kind === "file" ? entry.startLine : undefined;
@@ -961,7 +989,14 @@ export const PreviewSidePanel = memo(function PreviewSidePanel({
         }
       }}
     >
-      <header className="preview-side-panel-header">
+      <header
+        className="preview-side-panel-header"
+        onContextMenu={(event) => {
+          if (event.shiftKey) return;
+          event.preventDefault();
+          setHeaderContextMenu({ x: event.clientX, y: event.clientY });
+        }}
+      >
         <div className="preview-side-panel-heading">
           <HeaderIcon size={14} className="preview-side-panel-icon" aria-hidden="true" />
           <div className="preview-side-panel-titles">
@@ -1220,6 +1255,83 @@ export const PreviewSidePanel = memo(function PreviewSidePanel({
           </div>
         ) : null}
       </div>
+      {headerContextMenu ? (() => {
+        const menuWidth = 220;
+        const menuHeight = entry.kind === "web" ? 134 : 134;
+        const left = Math.max(8, Math.min(headerContextMenu.x, window.innerWidth - menuWidth - 8));
+        const top = Math.max(8, Math.min(headerContextMenu.y, window.innerHeight - menuHeight - 8));
+        return (
+          <div
+            className="terminal-link-context-menu"
+            role="menu"
+            aria-label="Side panel preview actions"
+            style={{ left: `${left}px`, top: `${top}px` }}
+            onContextMenu={(event) => event.preventDefault()}
+          >
+            <div className="terminal-link-context-header" title={subtitle}>
+              {subtitle}
+            </div>
+            <button
+              type="button"
+              role="menuitem"
+              className="terminal-link-context-item"
+              onClick={() => {
+                handleCopy();
+                setHeaderContextMenu(null);
+              }}
+            >
+              {entry.kind === "file" ? "Copy Path" : "Copy URL"}
+            </button>
+            {entry.kind === "file" ? (
+              <button
+                type="button"
+                role="menuitem"
+                className="terminal-link-context-item"
+                onClick={() => {
+                  onCopyText(entry.url);
+                  setHeaderContextMenu(null);
+                }}
+              >
+                Copy file:// URL
+              </button>
+            ) : (
+              <button
+                type="button"
+                role="menuitem"
+                className="terminal-link-context-item"
+                onClick={() => {
+                  onOpenExternal(entry.url);
+                  setHeaderContextMenu(null);
+                }}
+              >
+                Open in New Tab
+              </button>
+            )}
+            <button
+              type="button"
+              role="menuitem"
+              className="terminal-link-context-item"
+              onClick={() => {
+                onReload();
+                setHeaderContextMenu(null);
+              }}
+            >
+              Reload
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              className="terminal-link-context-item"
+              onClick={() => {
+                setHeaderContextMenu(null);
+                onClose();
+              }}
+            >
+              Close Side Panel
+            </button>
+          </div>
+        );
+      })() : null}
     </aside>
   );
 });

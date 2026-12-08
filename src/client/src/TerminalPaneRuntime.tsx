@@ -16,8 +16,10 @@ import {
   installWrappedUrlLinkProvider,
   invalidateTerminalLinkCache,
   isSafeTerminalLinkUrl,
+  isSidePanelWebLinkUrl,
   isTouchLinkTapMatch,
   openTerminalLinkUrl,
+  parseFileTerminalLinkUrl,
   type PendingTouchLinkTap,
   type TerminalWithLinkSurface,
 } from "./terminal-links";
@@ -225,6 +227,7 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
   const [mobilePasteFallback, setMobilePasteFallback] = useState<string | null>(null);
   const [mobilePasteReading, setMobilePasteReading] = useState(false);
   const [tappedTerminalLink, setTappedTerminalLink] = useState<string | null>(null);
+  const [linkContextMenu, setLinkContextMenu] = useState<{ url: string; x: number; y: number } | null>(null);
   const visibleMediaItems = mediaItems;
 
   useEffect(() => {
@@ -239,6 +242,38 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
     document.addEventListener("visibilitychange", handleVisibilityChange);
     return () => document.removeEventListener("visibilitychange", handleVisibilityChange);
   }, [active, tappedTerminalLink]);
+
+  useEffect(() => {
+    if (!linkContextMenu) return;
+    if (!active) {
+      setLinkContextMenu(null);
+      return;
+    }
+    const handlePointerDown = (event: PointerEvent) => {
+      if (event.target instanceof Element && event.target.closest(".terminal-link-context-menu")) {
+        return;
+      }
+      setLinkContextMenu(null);
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        setLinkContextMenu(null);
+      }
+    };
+    const closeMenu = () => setLinkContextMenu(null);
+    document.addEventListener("pointerdown", handlePointerDown, true);
+    document.addEventListener("keydown", handleKeyDown, true);
+    window.addEventListener("blur", closeMenu);
+    window.addEventListener("resize", closeMenu);
+    return () => {
+      document.removeEventListener("pointerdown", handlePointerDown, true);
+      document.removeEventListener("keydown", handleKeyDown, true);
+      window.removeEventListener("blur", closeMenu);
+      window.removeEventListener("resize", closeMenu);
+    };
+  }, [active, linkContextMenu]);
 
   useEffect(() => {
     colorSchemeRef.current = colorScheme;
@@ -1561,14 +1596,30 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
       };
       document.addEventListener("mouseup", mouseGestureEndListener);
       document.addEventListener("dragstart", mouseGestureDragStartListener);
-      contextMenuListener = () => {
+      contextMenuListener = (event) => {
         resetStaleMouseGestures();
         const selection = rectangularSelection?.text || term.getSelection() || contextMenuSelection;
         contextMenuSelection = "";
         if (!selection) {
           clearContextCopyBridge();
+          if (!event.shiftKey) {
+            const linkUrl = findTerminalLinkAtClientPoint(
+              term as unknown as TerminalWithLinkSurface,
+              event.clientX,
+              event.clientY,
+              { getCwd: () => paneCwdRef.current },
+            );
+            if (linkUrl) {
+              event.preventDefault();
+              event.stopPropagation();
+              setLinkContextMenu({ url: linkUrl, x: event.clientX, y: event.clientY });
+              return;
+            }
+          }
+          setLinkContextMenu(null);
           return;
         }
+        setLinkContextMenu(null);
         prepareContextCopyBridge(selection);
       };
       term.element?.addEventListener("contextmenu", contextMenuListener, { capture: true });
@@ -2082,7 +2133,12 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
         ref={terminalHostShellRef}
         className="terminal-host-shell"
         onPointerDown={(event) => {
-          if (event.target instanceof Element && event.target.closest(".terminal-link-banner")) return;
+          if (
+            event.target instanceof Element &&
+            event.target.closest(".terminal-link-banner, .terminal-link-context-menu")
+          ) {
+            return;
+          }
           onActivate();
           if (event.pointerType !== "touch") terminalRef.current?.focus();
         }}
@@ -2156,6 +2212,131 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
             </button>
           </div>
         ) : null}
+        {linkContextMenu ? (() => {
+          const parsedFile = parseFileTerminalLinkUrl(linkContextMenu.url);
+          const isLocalWeb =
+            !parsedFile && isSidePanelWebLinkUrl(linkContextMenu.url, window.location.hostname);
+          const pathWithLine = parsedFile
+            ? parsedFile.startLine !== undefined
+              ? parsedFile.endLine !== undefined && parsedFile.endLine !== parsedFile.startLine
+                ? `${parsedFile.path}:${parsedFile.startLine}-${parsedFile.endLine}`
+                : parsedFile.column !== undefined
+                  ? `${parsedFile.path}:${parsedFile.startLine}:${parsedFile.column}`
+                  : `${parsedFile.path}:${parsedFile.startLine}`
+              : null
+            : null;
+          const menuWidth = 232;
+          const menuHeight = parsedFile ? (pathWithLine ? 168 : 134) : isLocalWeb ? 134 : 100;
+          const left = Math.max(8, Math.min(linkContextMenu.x, window.innerWidth - menuWidth - 8));
+          const top = Math.max(8, Math.min(linkContextMenu.y, window.innerHeight - menuHeight - 8));
+          const labelPreview = parsedFile ? parsedFile.path : linkContextMenu.url;
+          const closeAndFocus = () => {
+            setLinkContextMenu(null);
+            terminalRef.current?.focus();
+          };
+          return (
+            <div
+              className="terminal-link-context-menu"
+              role="menu"
+              aria-label="Terminal link actions"
+              style={{ left: `${left}px`, top: `${top}px` }}
+              onContextMenu={(event) => event.preventDefault()}
+            >
+              <div className="terminal-link-context-header" title={labelPreview}>
+                {labelPreview}
+              </div>
+              {parsedFile || isLocalWeb ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="terminal-link-context-item"
+                  onClick={() => {
+                    onOpenLinkRef.current?.(linkContextMenu.url);
+                    closeAndFocus();
+                  }}
+                >
+                  Open in Side Panel
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="terminal-link-context-item"
+                  onClick={() => {
+                    openTerminalLinkUrl(linkContextMenu.url);
+                    closeAndFocus();
+                  }}
+                >
+                  Open Link
+                </button>
+              )}
+              {isLocalWeb ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="terminal-link-context-item"
+                  onClick={() => {
+                    openTerminalLinkUrl(linkContextMenu.url);
+                    closeAndFocus();
+                  }}
+                >
+                  Open in New Tab
+                </button>
+              ) : null}
+              {parsedFile ? (
+                <>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="terminal-link-context-item"
+                    onClick={() => {
+                      void writeBrowserClipboard(parsedFile.path).catch(() => undefined);
+                      closeAndFocus();
+                    }}
+                  >
+                    Copy Path
+                  </button>
+                  {pathWithLine ? (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="terminal-link-context-item"
+                      onClick={() => {
+                        void writeBrowserClipboard(pathWithLine).catch(() => undefined);
+                        closeAndFocus();
+                      }}
+                    >
+                      Copy Path with Line
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="terminal-link-context-item"
+                    onClick={() => {
+                      void writeBrowserClipboard(parsedFile.url).catch(() => undefined);
+                      closeAndFocus();
+                    }}
+                  >
+                    Copy file:// URL
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="terminal-link-context-item"
+                  onClick={() => {
+                    void writeBrowserClipboard(linkContextMenu.url).catch(() => undefined);
+                    closeAndFocus();
+                  }}
+                >
+                  Copy URL
+                </button>
+              )}
+            </div>
+          );
+        })() : null}
         {graphicsDiagnostic ? (
           <div className="terminal-graphics-diagnostic" role="status" aria-live="polite">
             <span>
