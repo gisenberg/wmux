@@ -97,6 +97,7 @@ const routeCases: Array<[string, string, string]> = [
   ["repository-snapshot-read", "GET", "/api/repository-snapshots/snapshot"],
   ["pane-notifications-read", "POST", "/api/panes/pane/notifications/read"],
   ["pane-close", "DELETE", "/api/tabs/tab/panes/pane"], ["attachment-read", "GET", "/api/attachments/pane/file"],
+  ["file-preview", "GET", "/api/file-preview"], ["file-preview-raw", "GET", "/api/file-preview/raw"],
 ];
 
 test("every reviewed API route has one exact method/pattern policy", () => {
@@ -128,6 +129,9 @@ test("browser, automation, helper, registration, and legacy policies are separat
   assert.equal(authorizeHttpPrincipal(auth, principal("helper"), policy("GET", "/api/delegations/run")), false);
   assert.equal(authorizeHttpPrincipal(auth, principal("automation"), policy("POST", "/api/notifications")), false);
   assert.equal(authorizeHttpPrincipal(auth, principal("helper"), policy("POST", "/api/notifications")), true);
+  assert.equal(authorizeHttpPrincipal(auth, principal("browser-session"), policy("GET", "/api/file-preview")), true);
+  assert.equal(authorizeHttpPrincipal(auth, principal("automation"), policy("GET", "/api/file-preview")), false);
+  assert.equal(authorizeHttpPrincipal(auth, principal("helper"), policy("GET", "/api/file-preview/raw")), false);
   for (const [id, method, path] of routeCases.filter(([id]) => id.startsWith("codex-task-"))) {
     assert.equal(authorizeHttpPrincipal(auth, principal("browser-session"), policy(method, path)), true, id);
     for (const kind of ["automation", "helper", "registration", "registered-host"] as const) {

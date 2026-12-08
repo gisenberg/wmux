@@ -7,10 +7,15 @@ import {
   findTerminalUrlLinks,
   guardAlternateScreenScrollback,
   installWrappedUrlLinkProvider,
+  isClickableTerminalLinkUrl,
   isSafeTerminalLinkUrl,
+  isSidePanelFileLinkUrl,
+  isSidePanelLinkUrl,
+  isSidePanelWebLinkUrl,
   isTouchLinkTapMatch,
   isWebTerminalLinkUrl,
   openTerminalLinkUrl,
+  parseFileTerminalLinkUrl,
   type TerminalLinkBuffer,
   type TerminalLinkCell,
   type TerminalLinkLine,
@@ -425,7 +430,7 @@ test("detects and opens custom desktop protocol links while blocking unsafe sche
   const customUrl = "bambustudio://local?path=h3c-color-benchy%2F3MF%2FH3C_Realistic_Color_Benchy.3mf";
   const buffer = makeBuffer([
     { text: `Open in slicer: ${customUrl}`, cols: 120 },
-    { text: "Blocked: file:///etc/passwd ws://127.0.0.1:3478/ws javascript://alert(1)", cols: 120 },
+    { text: "Blocked: file://remote.example/share ws://127.0.0.1:3478/ws javascript://alert(1)", cols: 120 },
     { text: "Not links: foo:bar localhost:3478 std::vector", cols: 120 },
   ], 120);
 
@@ -624,4 +629,83 @@ test("ignores bogus non-zero wasm scrollback while alternate screen is active", 
   altScreen = false;
   rawScrollback = 42;
   assert.equal(term.wasmTerm?.getScrollbackLength?.(), 42);
+});
+
+test("classifies local/tailnet web URLs and file:// links for the side panel without weakening openTerminalLinkUrl", () => {
+  // CAD viewer & local/tailnet web links route to side panel.
+  assert.equal(
+    isSidePanelWebLinkUrl("https://haswell.tailac3d8.ts.net:7447/?file=project%2Fpart.3mf"),
+    true,
+  );
+  assert.equal(isSidePanelWebLinkUrl("http://localhost:3000/docs"), true);
+  assert.equal(isSidePanelWebLinkUrl("http://127.0.0.1:8080/status"), true);
+  assert.equal(isSidePanelWebLinkUrl("http://[::1]:5173/"), true);
+  assert.equal(isSidePanelWebLinkUrl("http://192.168.1.42:8000/"), true);
+  assert.equal(isSidePanelWebLinkUrl("http://10.0.0.5:3000/"), true);
+  assert.equal(isSidePanelWebLinkUrl("http://172.20.1.2/"), true);
+  assert.equal(isSidePanelWebLinkUrl("http://100.80.1.2:7447/"), true);
+  assert.equal(isSidePanelWebLinkUrl("http://haswell.internal:7447/"), true);
+  assert.equal(isSidePanelWebLinkUrl("http://printer.local/"), true);
+  assert.equal(isSidePanelWebLinkUrl("https://dev.example.com/app", "dev.example.com"), true);
+
+  // Public web URLs and non-web schemes do NOT route to side panel web view.
+  assert.equal(isSidePanelWebLinkUrl("https://github.com/gisenberg/wmux"), false);
+  assert.equal(isSidePanelWebLinkUrl("https://1.1.1.1/"), false);
+  assert.equal(isSidePanelWebLinkUrl("https://172.32.0.1/"), false);
+  assert.equal(isSidePanelWebLinkUrl("https://100.128.0.1/"), false);
+  assert.equal(isSidePanelWebLinkUrl("bambustudio://local?path=test.3mf"), false);
+  assert.equal(isSidePanelWebLinkUrl("file:///mnt/storage/a.ts"), false);
+
+  // file:// parsing with line ranges, single lines, :line:col suffixes, and decoding.
+  assert.deepEqual(
+    parseFileTerminalLinkUrl("file:///mnt/storage/sw_projects/wmux/src/app.ts#L10-L25"),
+    {
+      url: "file:///mnt/storage/sw_projects/wmux/src/app.ts#L10-L25",
+      path: "/mnt/storage/sw_projects/wmux/src/app.ts",
+      startLine: 10,
+      endLine: 25,
+    },
+  );
+  assert.deepEqual(
+    parseFileTerminalLinkUrl("file:///mnt/storage/notes%20v2.md#L42"),
+    {
+      url: "file:///mnt/storage/notes%20v2.md#L42",
+      path: "/mnt/storage/notes v2.md",
+      startLine: 42,
+    },
+  );
+  assert.deepEqual(
+    parseFileTerminalLinkUrl("file://localhost/tmp/stack.ts:15:3"),
+    {
+      url: "file://localhost/tmp/stack.ts:15:3",
+      path: "/tmp/stack.ts",
+      startLine: 15,
+      column: 3,
+    },
+  );
+  assert.deepEqual(
+    parseFileTerminalLinkUrl("file:///tmp/rev.ts#L20-L10"),
+    {
+      url: "file:///tmp/rev.ts#L20-L10",
+      path: "/tmp/rev.ts",
+      startLine: 10,
+      endLine: 20,
+    },
+  );
+  assert.equal(parseFileTerminalLinkUrl("file://remote.example/share/a.txt"), null);
+  assert.equal(parseFileTerminalLinkUrl("file:///"), null);
+  assert.equal(parseFileTerminalLinkUrl("https://example.com/a.ts"), null);
+
+  // Clickable in terminal (plain text + OSC 8), but NEVER opened directly via window.open.
+  const fileUrl = "file:///mnt/storage/sw_projects/wmux/README.md#L5-L12";
+  assert.equal(isSidePanelFileLinkUrl(fileUrl), true);
+  assert.equal(isSidePanelLinkUrl(fileUrl), true);
+  assert.equal(isClickableTerminalLinkUrl(fileUrl), true);
+  assert.equal(isSafeTerminalLinkUrl(fileUrl), false);
+  assert.equal(openTerminalLinkUrl(fileUrl), false);
+
+  const buffer = makeBuffer([{ text: `See ${fileUrl} for details`, cols: 100 }], 100);
+  const matches = findTerminalUrlLinks(buffer, 0);
+  assert.equal(matches.length, 1);
+  assert.equal(matches[0]!.text, fileUrl);
 });

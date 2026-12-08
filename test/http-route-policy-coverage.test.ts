@@ -64,6 +64,8 @@ const documentedRoutes = [
   ["run-event", "POST", "/api/run-events"],
   ["stream-request", "POST", "/api/streams/linux-box/request"],
   ["stream-release", "DELETE", "/api/streams/linux-box/request/request"],
+  ["file-preview", "GET", "/api/file-preview"],
+  ["file-preview-raw", "GET", "/api/file-preview/raw"],
 ] as const;
 
 test("every dispatched HTTP route has one matching authorization policy", async () => {

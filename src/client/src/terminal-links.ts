@@ -338,7 +338,11 @@ export const findTerminalUrlLinks = (
     let match = URL_REGEX.exec(scanSlice);
     while (match !== null) {
       const hierarchicalScheme = match[1]?.toLowerCase();
-      if (hierarchicalScheme && BLOCKED_URL_SCHEMES.has(hierarchicalScheme)) {
+      if (
+        hierarchicalScheme &&
+        hierarchicalScheme !== "file" &&
+        BLOCKED_URL_SCHEMES.has(hierarchicalScheme)
+      ) {
         match = URL_REGEX.exec(scanSlice);
         continue;
       }
@@ -462,7 +466,7 @@ export const findTerminalUrlLinks = (
       }
 
       const assembled = trimAssembledUrl(segments);
-      if (assembled) {
+      if (assembled && isClickableTerminalLinkUrl(assembled.text)) {
         found.push({
           text: assembled.text,
           range: {
@@ -490,8 +494,173 @@ export const isSafeTerminalLinkUrl = (url: string): boolean => {
   return true;
 };
 
+export interface ParsedFileTerminalLink {
+  url: string;
+  path: string;
+  startLine?: number;
+  endLine?: number;
+  column?: number;
+}
+
+const FILE_HASH_LINE_RE = /^#L?(\d+)(?:-L?(\d+))?$/i;
+const FILE_PATH_LINE_COL_RE = /^(.*):(\d+):(\d+)$/;
+const FILE_PATH_LINE_RE = /^(.*):(\d+)$/;
+
+const parsePositiveInt = (raw: string | undefined): number | undefined => {
+  if (!raw) return undefined;
+  const value = Number.parseInt(raw, 10);
+  return Number.isSafeInteger(value) && value >= 1 ? value : undefined;
+};
+
+export const parseFileTerminalLinkUrl = (url: string): ParsedFileTerminalLink | null => {
+  const trimmed = url.trim();
+  if (!/^file:\/\//i.test(trimmed)) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "file:") return null;
+  const host = parsed.hostname.toLowerCase();
+  if (host !== "" && host !== "localhost") return null;
+
+  let decodedPath: string;
+  try {
+    decodedPath = decodeURIComponent(parsed.pathname);
+  } catch {
+    return null;
+  }
+  if (!decodedPath.startsWith("/") || decodedPath.includes("\0")) return null;
+
+  let startLine: number | undefined;
+  let endLine: number | undefined;
+  let column: number | undefined;
+
+  if (parsed.hash) {
+    const hashMatch = FILE_HASH_LINE_RE.exec(parsed.hash);
+    if (hashMatch) {
+      startLine = parsePositiveInt(hashMatch[1]);
+      endLine = parsePositiveInt(hashMatch[2]);
+      if (startLine !== undefined && endLine !== undefined && endLine < startLine) {
+        [startLine, endLine] = [endLine, startLine];
+      }
+    }
+  }
+
+  if (startLine === undefined) {
+    const lineColMatch = FILE_PATH_LINE_COL_RE.exec(decodedPath);
+    if (lineColMatch && lineColMatch[1] && lineColMatch[1].startsWith("/")) {
+      const parsedLine = parsePositiveInt(lineColMatch[2]);
+      const parsedCol = parsePositiveInt(lineColMatch[3]);
+      if (parsedLine !== undefined && parsedCol !== undefined) {
+        decodedPath = lineColMatch[1];
+        startLine = parsedLine;
+        column = parsedCol;
+      }
+    } else {
+      const lineMatch = FILE_PATH_LINE_RE.exec(decodedPath);
+      if (lineMatch && lineMatch[1] && lineMatch[1].startsWith("/")) {
+        const parsedLine = parsePositiveInt(lineMatch[2]);
+        if (parsedLine !== undefined) {
+          decodedPath = lineMatch[1];
+          startLine = parsedLine;
+        }
+      }
+    }
+  }
+
+  if (decodedPath.length < 2) return null;
+  return {
+    url: trimmed,
+    path: decodedPath,
+    ...(startLine !== undefined ? { startLine } : {}),
+    ...(endLine !== undefined ? { endLine } : {}),
+    ...(column !== undefined ? { column } : {}),
+  };
+};
+
+export const isSidePanelFileLinkUrl = (url: string): boolean =>
+  parseFileTerminalLinkUrl(url) !== null;
+
+const normalizeHostname = (hostname: string): string =>
+  hostname.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+
+const parseIpv4Octets = (host: string): [number, number, number, number] | null => {
+  const parts = host.split(".");
+  if (parts.length !== 4) return null;
+  const nums: number[] = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const value = Number.parseInt(part, 10);
+    if (value < 0 || value > 255) return null;
+    nums.push(value);
+  }
+  return [nums[0]!, nums[1]!, nums[2]!, nums[3]!];
+};
+
+const isLocalOrTailnetHostname = (hostname: string, currentHostname?: string): boolean => {
+  const host = normalizeHostname(hostname);
+  if (!host) return false;
+  if (currentHostname && host === normalizeHostname(currentHostname)) return true;
+
+  if (host === "localhost" || host.endsWith(".localhost") || host === "::1" || host === "0.0.0.0") {
+    return true;
+  }
+
+  if (
+    host.endsWith(".ts.net") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host.endsWith(".lan") ||
+    host.endsWith(".home.arpa")
+  ) {
+    return true;
+  }
+
+  const ipv4 = parseIpv4Octets(host);
+  if (ipv4) {
+    const [a, b] = ipv4;
+    if (a === 127) return true; // Loopback
+    if (a === 10) return true; // RFC 1918
+    if (a === 172 && b >= 16 && b <= 31) return true; // RFC 1918
+    if (a === 192 && b === 168) return true; // RFC 1918
+    if (a === 100 && b >= 64 && b <= 127) return true; // Tailscale / CGNAT 100.64.0.0/10
+    if (a === 169 && b === 254) return true; // Link-local
+    return false;
+  }
+
+  // IPv6 ULA (fc00::/7, including Tailscale fd7a:115c:a1e0::/48) and link-local (fe80::/10)
+  if (host.includes(":")) {
+    return /^f[cd][0-9a-f]{2}:/.test(host) || /^fe[89ab][0-9a-f]:/.test(host);
+  }
+
+  // Unqualified single-label hostname (e.g. http://haswell:7447 or MagicDNS short name)
+  if (!host.includes(".")) return true;
+
+  return false;
+};
+
 export const isWebTerminalLinkUrl = (url: string): boolean =>
   /^https?:\/\//i.test(url.trim());
+
+export const isSidePanelWebLinkUrl = (url: string, currentHostname?: string): boolean => {
+  const trimmed = url.trim();
+  if (!isWebTerminalLinkUrl(trimmed)) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  return isLocalOrTailnetHostname(parsed.hostname, currentHostname);
+};
+
+export const isSidePanelLinkUrl = (url: string, currentHostname?: string): boolean =>
+  isSidePanelFileLinkUrl(url) || isSidePanelWebLinkUrl(url, currentHostname);
+
+export const isClickableTerminalLinkUrl = (url: string): boolean =>
+  isSafeTerminalLinkUrl(url) || isSidePanelFileLinkUrl(url);
 
 const EXTERNAL_PROTOCOL_IFRAME_CLEANUP_MS = 1_500;
 
@@ -577,12 +746,12 @@ export const findTerminalLinkAtCell = (
       screenRow < 0
         ? term.wasmTerm.getScrollbackHyperlinkUri?.(bufferRow, col)
         : term.wasmTerm.getHyperlinkUri?.(screenRow, col);
-    if (uri && isSafeTerminalLinkUrl(uri)) return uri.trim();
+    if (uri && isClickableTerminalLinkUrl(uri)) return uri.trim();
   }
 
   const matches = findTerminalUrlLinks(buffer, bufferRow);
   const hit = matches.find((match) => isPositionInsideRange(col, bufferRow, match.range));
-  return hit && isSafeTerminalLinkUrl(hit.text) ? hit.text : null;
+  return hit && isClickableTerminalLinkUrl(hit.text) ? hit.text : null;
 };
 
 export const findTerminalLinkAtClientPoint = (
@@ -693,10 +862,13 @@ export const invalidateTerminalLinkCache = (term: Terminal): void => {
   internalTerm.linkDetector?.invalidateCache?.();
 };
 
-export const installWrappedUrlLinkProvider = (term: Terminal): void => {
+export const installWrappedUrlLinkProvider = (
+  term: Terminal,
+  openUrl?: (url: string) => void,
+): void => {
   const internalTerm = term as unknown as TerminalWithLinkDetector;
   guardAlternateScreenScrollback(internalTerm);
-  const provider = createWrappedUrlLinkProvider(internalTerm);
+  const provider = createWrappedUrlLinkProvider(internalTerm, openUrl);
   const detector = internalTerm.linkDetector;
   if (detector && Array.isArray(detector.providers)) {
     const builtInIndex = detector.providers.findIndex(isBuiltInUrlRegexProvider);

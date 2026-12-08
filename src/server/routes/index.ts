@@ -5,6 +5,7 @@ import { bootstrapRoutes } from "./bootstrap-routes.js";
 import { codexBindingRoutes } from "./codex-binding-routes.js";
 import { codexTaskRoutes } from "./codex-task-routes.js";
 import { eventIngestRoutes } from "./event-ingest-routes.js";
+import { filePreviewRoutes } from "./file-preview-routes.js";
 import { mediaRoutes } from "./media-routes.js";
 import { machineRoutes } from "./machine-routes.js";
 import { registryRoutes } from "./registry-routes.js";
@@ -21,6 +22,7 @@ export const apiRoutes = [
   ...codexBindingRoutes,
   ...codexTaskRoutes,
   ...eventIngestRoutes,
+  ...filePreviewRoutes,
   ...mediaRoutes,
   ...machineRoutes,
   ...registryRoutes,

@@ -26,6 +26,7 @@ interface Props {
   onClosePane: (tabId: string, paneId: string) => void;
   onBell: (paneId: string) => void;
   onDismissMedia: (mediaId: string) => void;
+  onOpenLink?: (url: string) => boolean;
 }
 
 // Memoized: bootstrap resyncs preserve object identity for unchanged tabs
@@ -55,6 +56,7 @@ export const LayoutView = memo(function LayoutView({
   onClosePane,
   onBell,
   onDismissMedia,
+  onOpenLink,
 }: Props) {
   const [draftRatios, setDraftRatios] = useState<Record<string, number>>({});
   const dragRef = useRef<{
@@ -143,6 +145,7 @@ export const LayoutView = memo(function LayoutView({
           onClosePane={onClosePane}
           onBell={onBell}
           onDismissMedia={onDismissMedia}
+          onOpenLink={onOpenLink}
         />
       );
     }
@@ -202,6 +205,7 @@ interface LayoutPaneProps {
   onClosePane: (tabId: string, paneId: string) => void;
   onBell: (paneId: string) => void;
   onDismissMedia: (mediaId: string) => void;
+  onOpenLink?: (url: string) => boolean;
 }
 
 // Bridges the tab-level callbacks to TerminalPane's pane-scoped props with
@@ -231,6 +235,7 @@ const LayoutPane = memo(function LayoutPane({
   onClosePane,
   onBell,
   onDismissMedia,
+  onOpenLink,
 }: LayoutPaneProps) {
   const paneId = pane.id;
   const onActivate = useCallback(() => onActivatePane(tabId, paneId), [onActivatePane, tabId, paneId]);
@@ -264,6 +269,7 @@ const LayoutPane = memo(function LayoutPane({
       onClose={onClose}
       onBell={onPaneBell}
       onDismissMedia={onDismissMedia}
+      onOpenLink={onOpenLink}
     />
   );
 });

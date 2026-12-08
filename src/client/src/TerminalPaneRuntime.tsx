@@ -15,6 +15,7 @@ import {
   findTerminalLinkAtClientPoint,
   installWrappedUrlLinkProvider,
   invalidateTerminalLinkCache,
+  isSafeTerminalLinkUrl,
   isTouchLinkTapMatch,
   openTerminalLinkUrl,
   type PendingTouchLinkTap,
@@ -145,6 +146,7 @@ export interface TerminalPaneProps {
   onClose: () => void;
   onBell: () => void;
   onDismissMedia: (mediaId: string) => void;
+  onOpenLink?: (url: string) => boolean;
 }
 
 const modalOwnsFocus = (): boolean =>
@@ -175,6 +177,7 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
   onClose,
   onBell,
   onDismissMedia,
+  onOpenLink,
 }: TerminalPaneProps) {
   const colorScheme = useColorScheme();
   const colorSchemeRef = useRef(colorScheme);
@@ -202,6 +205,7 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
   const synchronizedOutputRef = useRef<SynchronizedOutputState>(createSynchronizedOutputState());
   const shellCursorPlacementRef = useRef(false);
   const onActivateRef = useRef(onActivate);
+  const onOpenLinkRef = useRef(onOpenLink);
   const activeRef = useRef(active);
   const focusSignalRef = useRef(focusSignal);
   const appliedFocusSignalRef = useRef(0);
@@ -242,6 +246,10 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
   useEffect(() => {
     onActivateRef.current = onActivate;
   }, [onActivate]);
+
+  useEffect(() => {
+    onOpenLinkRef.current = onOpenLink;
+  }, [onOpenLink]);
 
   useEffect(() => {
     tuiFrameRateRef.current = tuiFrameRate;
@@ -1299,6 +1307,10 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
             event.stopPropagation();
           }
         };
+        const openResolvedTerminalLink = (url: string) => {
+          if (onOpenLinkRef.current?.(url)) return;
+          openTerminalLinkUrl(url);
+        };
         terminalLinkClickListener = (event) => {
           if (isInsideLinkBanner(event.target)) return;
           if (isTouchLinkTapMatch(pendingTouchLinkTap, event.clientX, event.clientY)) {
@@ -1306,7 +1318,7 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
             pendingTouchLinkTap = null;
             event.preventDefault();
             event.stopPropagation();
-            openTerminalLinkUrl(url);
+            openResolvedTerminalLink(url);
             return;
           }
           const hasModifier = event.ctrlKey || event.metaKey;
@@ -1325,7 +1337,7 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
           event.preventDefault();
           event.stopPropagation();
           if (isCoarsePlainTap) setTappedTerminalLink(url);
-          openTerminalLinkUrl(url);
+          openResolvedTerminalLink(url);
         };
         touchHostShell.addEventListener("pointerdown", touchPointerDownListener);
         touchHostShell.addEventListener("pointermove", touchPointerMoveListener, { passive: false });
@@ -1335,7 +1347,10 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
         touchHostShell.addEventListener("click", terminalLinkClickListener, { capture: true });
       }
       term.open(containerRef.current);
-      installWrappedUrlLinkProvider(term);
+      installWrappedUrlLinkProvider(term, (url) => {
+        if (onOpenLinkRef.current?.(url)) return;
+        openTerminalLinkUrl(url);
+      });
       rendererDevicePixelRatio = terminalRendererDevicePixelRatio(window.devicePixelRatio);
       term.setDevicePixelRatio(rendererDevicePixelRatio);
       if (predictionCanvasRef.current) {
@@ -2079,16 +2094,35 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
         ) : null}
         {tappedTerminalLink ? (
           <div className="terminal-link-banner" role="region" aria-label="Detected terminal link">
-            <a
-              className="terminal-link-open"
-              href={tappedTerminalLink}
-              target="_blank"
-              rel="noopener noreferrer"
-              aria-label="Open link"
-              onClick={() => setTappedTerminalLink(null)}
-            >
-              [OPEN]
-            </a>
+            {isSafeTerminalLinkUrl(tappedTerminalLink) ? (
+              <a
+                className="terminal-link-open"
+                href={tappedTerminalLink}
+                target="_blank"
+                rel="noopener noreferrer"
+                aria-label="Open link"
+                onClick={(event) => {
+                  if (onOpenLinkRef.current?.(tappedTerminalLink)) {
+                    event.preventDefault();
+                  }
+                  setTappedTerminalLink(null);
+                }}
+              >
+                [OPEN]
+              </a>
+            ) : (
+              <button
+                type="button"
+                className="terminal-link-open"
+                aria-label="Open link"
+                onClick={() => {
+                  onOpenLinkRef.current?.(tappedTerminalLink);
+                  setTappedTerminalLink(null);
+                }}
+              >
+                [OPEN]
+              </button>
+            )}
             <span className="terminal-link-url" title={tappedTerminalLink}>{tappedTerminalLink}</span>
             <button
               type="button"
