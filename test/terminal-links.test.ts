@@ -705,7 +705,7 @@ test("classifies local/tailnet web URLs and file:// links for the side panel wit
   assert.equal(openTerminalLinkUrl(fileUrl), false);
 
   const buffer = makeBuffer([{ text: `See ${fileUrl} for details`, cols: 100 }], 100);
-  const matches = findTerminalUrlLinks(buffer, 0);
+  const matches = findTerminalUrlLinks(buffer, 0, { localFiles: true });
   assert.equal(matches.length, 1);
   assert.equal(matches[0]!.text, fileUrl);
 
@@ -721,7 +721,7 @@ test("classifies local/tailnet web URLs and file:// links for the side panel wit
     ],
     120,
   );
-  const row0 = findTerminalUrlLinks(pathBuffer, 0);
+  const row0 = findTerminalUrlLinks(pathBuffer, 0, { localFiles: true });
   assert.deepEqual(
     row0.map((m) => m.text),
     [
@@ -729,7 +729,7 @@ test("classifies local/tailnet web URLs and file:// links for the side panel wit
       "file:///mnt/storage/sw_projects/wmux/README.md#L10-L20",
     ],
   );
-  const row1 = findTerminalUrlLinks(pathBuffer, 1);
+  const row1 = findTerminalUrlLinks(pathBuffer, 1, { localFiles: true });
   assert.deepEqual(
     row1.map((m) => m.text),
     [
@@ -746,7 +746,7 @@ test("classifies local/tailnet web URLs and file:// links for the side panel wit
       endLine: 40,
     },
   );
-  const row2 = findTerminalUrlLinks(pathBuffer, 2);
+  const row2 = findTerminalUrlLinks(pathBuffer, 2, { localFiles: true });
   assert.deepEqual(
     row2.map((m) => m.text),
     [
@@ -755,12 +755,12 @@ test("classifies local/tailnet web URLs and file:// links for the side panel wit
     ],
   );
   // Without cwd, relative paths do not match.
-  assert.deepEqual(findTerminalUrlLinks(pathBuffer, 3), []);
-  assert.deepEqual(findTerminalUrlLinks(pathBuffer, 4), []);
+  assert.deepEqual(findTerminalUrlLinks(pathBuffer, 3, { localFiles: true }), []);
+  assert.deepEqual(findTerminalUrlLinks(pathBuffer, 4, { localFiles: true }), []);
 
   // With pane cwd, relative paths (including agy-shortened .gemini/... paths, ./ and ~/) resolve cleanly.
   assert.deepEqual(
-    findTerminalUrlLinks(pathBuffer, 4, { cwd: "/home/iceparrot" }).map((m) => m.text),
+    findTerminalUrlLinks(pathBuffer, 4, { cwd: "/home/iceparrot", localFiles: true }).map((m) => m.text),
     [
       "file:///home/iceparrot/.gemini/antigravity-cli/brain/id/scratch/preview-demo.html",
       "file:///home/iceparrot/README.md",
@@ -768,7 +768,20 @@ test("classifies local/tailnet web URLs and file:// links for the side panel wit
     ],
   );
   assert.deepEqual(
-    findTerminalUrlLinks(pathBuffer, 3, { cwd: "/home/iceparrot" }).map((m) => m.text),
+    findTerminalUrlLinks(pathBuffer, 3, { cwd: "/home/iceparrot", localFiles: true }).map((m) => m.text),
     ["file:///home/iceparrot/relative/dir/file.md"],
+  );
+});
+
+test("file links stay inert unless the pane runs on the wmux server's machine", () => {
+  const buffer = makeBuffer([
+    { text: "See file:///etc/hosts and /tmp/report.md:3 and ./notes.md", cols: 100 },
+  ], 100);
+  const remote = findTerminalUrlLinks(buffer, 0, { cwd: "/home/remote" });
+  assert.deepEqual(remote, []);
+  assert.deepEqual(findTerminalUrlLinks(buffer, 0, { cwd: "/home/remote", localFiles: () => false }), []);
+  assert.deepEqual(
+    findTerminalUrlLinks(buffer, 0, { cwd: "/home/local", localFiles: () => true }).map((m) => m.text),
+    ["file:///etc/hosts", "file:///tmp/report.md:3", "file:///home/local/notes.md"],
   );
 });

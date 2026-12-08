@@ -213,6 +213,9 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
   const onOpenLinkRef = useRef(onOpenLink);
   const singleClickInternalLinksRef = useRef(singleClickInternalLinks);
   const paneCwdRef = useRef(pane.cwd);
+  // File links preview the wmux server's filesystem, so only panes on the
+  // server's own machine may resolve them.
+  const paneLocalFilesRef = useRef(false);
   const activeRef = useRef(active);
   const focusSignalRef = useRef(focusSignal);
   const appliedFocusSignalRef = useRef(0);
@@ -298,6 +301,11 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
   useEffect(() => {
     paneCwdRef.current = pane.cwd;
   }, [pane.cwd]);
+
+  useEffect(() => {
+    paneLocalFilesRef.current =
+      machines.find((machine) => machine.id === pane.machineId)?.kind === "local";
+  }, [machines, pane.machineId]);
 
   useEffect(() => {
     tuiFrameRateRef.current = tuiFrameRate;
@@ -1314,7 +1322,7 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
               term as unknown as TerminalWithLinkSurface,
               event.clientX,
               event.clientY,
-              { getCwd: () => paneCwdRef.current },
+              { getCwd: () => paneCwdRef.current, localFiles: () => paneLocalFilesRef.current },
             );
             if (url) {
               pendingTouchLinkTap = { url, x: event.clientX, y: event.clientY, at: Date.now() };
@@ -1351,7 +1359,7 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
             term as unknown as TerminalWithLinkSurface,
             touch.clientX,
             touch.clientY,
-            { getCwd: () => paneCwdRef.current },
+            { getCwd: () => paneCwdRef.current, localFiles: () => paneLocalFilesRef.current },
           );
           if (url) {
             pendingTouchLinkTap = { url, x: touch.clientX, y: touch.clientY, at: Date.now() };
@@ -1404,7 +1412,7 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
             term as unknown as TerminalWithLinkSurface,
             event.clientX,
             event.clientY,
-            { getCwd: () => paneCwdRef.current },
+            { getCwd: () => paneCwdRef.current, localFiles: () => paneLocalFilesRef.current },
           );
           if (!url) return;
           if (!hasModifier && !isCoarsePlainTap) {
@@ -1443,7 +1451,7 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
           if (onOpenLinkRef.current?.(url)) return;
           openTerminalLinkUrl(url);
         },
-        { getCwd: () => paneCwdRef.current },
+        { getCwd: () => paneCwdRef.current, localFiles: () => paneLocalFilesRef.current },
       );
       rendererDevicePixelRatio = terminalRendererDevicePixelRatio(window.devicePixelRatio);
       term.setDevicePixelRatio(rendererDevicePixelRatio);
@@ -1640,7 +1648,7 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
             term as unknown as TerminalWithLinkSurface,
             event.clientX,
             event.clientY,
-            { getCwd: () => paneCwdRef.current },
+            { getCwd: () => paneCwdRef.current, localFiles: () => paneLocalFilesRef.current },
           );
           if (clickedLink && isSidePanelLinkUrl(clickedLink, window.location.hostname)) {
             pendingPlainSidePanelLink = {
@@ -1696,7 +1704,7 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
               term as unknown as TerminalWithLinkSurface,
               event.clientX,
               event.clientY,
-              { getCwd: () => paneCwdRef.current },
+              { getCwd: () => paneCwdRef.current, localFiles: () => paneLocalFilesRef.current },
             );
             if (linkUrl) {
               event.preventDefault();

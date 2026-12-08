@@ -314,7 +314,19 @@ const isPositionInsideRange = (
 export interface TerminalLinkLookupOptions {
   cwd?: string;
   getCwd?: () => string | undefined;
+  /**
+   * File links open through /api/file-preview, which reads the wmux server's
+   * own filesystem. Enable them only for panes running on that machine so a
+   * path printed by an SSH or Windows pane never previews a same-named server
+   * file. Defaults to disabled.
+   */
+  localFiles?: boolean | (() => boolean);
 }
+
+const allowsLocalFileLinks = (options?: TerminalLinkLookupOptions): boolean => {
+  const value = options?.localFiles;
+  return typeof value === "function" ? value() : value === true;
+};
 
 const resolveLookupCwd = (options?: TerminalLinkLookupOptions): string | undefined => {
   const raw = (options?.getCwd ? options.getCwd() : options?.cwd)?.trim();
@@ -354,6 +366,7 @@ export const findTerminalUrlLinks = (
   targetRow: number,
   options?: TerminalLinkLookupOptions,
 ): TerminalUrlLinkMatch[] => {
+  const localFileLinks = allowsLocalFileLinks(options);
   const rowCache = new Map<number, RowGeometry | null>();
   const getRow = (row: number): RowGeometry | null => {
     if (!rowCache.has(row)) rowCache.set(row, inspectRow(buffer, row));
@@ -390,8 +403,9 @@ export const findTerminalUrlLinks = (
       const hierarchicalScheme = match[1]?.toLowerCase();
       if (
         hierarchicalScheme &&
-        hierarchicalScheme !== "file" &&
-        BLOCKED_URL_SCHEMES.has(hierarchicalScheme)
+        (hierarchicalScheme === "file"
+          ? !localFileLinks
+          : BLOCKED_URL_SCHEMES.has(hierarchicalScheme))
       ) {
         match = URL_REGEX.exec(scanSlice);
         continue;
@@ -532,7 +546,7 @@ export const findTerminalUrlLinks = (
     // Also detect standalone POSIX file paths (absolute /path/to/file.ext, or
     // relative ./file.md / dir/file.html / ~/file.md when pane cwd is known)
     // with optional :line, :line:col, :start-end, or #Lstart-Lend anchors.
-    if (row === targetRow) {
+    if (row === targetRow && localFileLinks) {
       const pushPathMatch = (
         filePath: string,
         startCol: number,

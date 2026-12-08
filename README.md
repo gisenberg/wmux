@@ -481,6 +481,12 @@ Automation, helper, registration, and registered-host credentials cannot access 
   reachable. A server or remote-host crash can leave a private file until the
   next opportunistic sweep (or manual cleanup under the per-user wmux runtime
   directory); stage paths are not persisted in workspace state.
+- Each workspace has a resizable side panel for previews.
+  Local and tailnet web links, `file://` URLs, and absolute or pane-relative file paths open there.
+  Public web links still open in a new browser tab.
+  Links open with `Ctrl+Click` by default; the `SIDE PANEL LINKS` setting enables plain single-click for side-panel links.
+  File previews read the wmux server's own filesystem, so file links are only detected in panes on the `local` machine.
+  Paths printed by SSH, PowerShell, and session-agent panes on other hosts are not linked.
 
 Open the command palette with `Cmd/Ctrl+K` for navigation, host-scoped session
 creation, splits, settings, diagnostics, activity, and session audit actions.
@@ -1051,6 +1057,8 @@ known implementation gaps. Report vulnerabilities privately according to the
   close.
 - Dynamic registered panes need separately provisioned auth for helpers that
   post back to wmux.
+- Side-panel file previews are limited to panes on the wmux server's `local`
+  machine; remote-host file preview is not implemented.
 - Output acknowledgements name the newest forwarded keystroke rather than the
   keystroke that produced the bytes. The browser settles predictions against
   the rendered cells to compensate, but the Windows agent does not yet record

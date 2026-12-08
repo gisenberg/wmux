@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pipeline } from "node:stream/promises";
 import {
   HttpError,
   type ApiRoute,
@@ -30,13 +31,13 @@ const HTML_EXTS = new Set([".html", ".htm"]);
 const safeInlineFilename = (name: string): string =>
   name.replace(/[^\w .()[\]-]+/g, "_").slice(0, 120) || "file";
 
-const resolveRegularFile = (rawPath: string | null): {
+const resolveRegularFile = async (rawPath: string | null): Promise<{
   requestedPath: string;
   realPath: string;
   stat: fs.Stats;
   name: string;
   ext: string;
-} => {
+}> => {
   let trimmed = (rawPath ?? "").trim();
   if (!trimmed || trimmed.includes("\0")) {
     throw new HttpError(400, "invalid_file_path");
@@ -50,8 +51,8 @@ const resolveRegularFile = (rawPath: string | null): {
   let realPath: string;
   let stat: fs.Stats;
   try {
-    realPath = fs.realpathSync(trimmed);
-    stat = fs.statSync(realPath);
+    realPath = await fs.promises.realpath(trimmed);
+    stat = await fs.promises.stat(realPath);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException)?.code;
     if (code === "ENOENT" || code === "ENOTDIR") {
@@ -70,15 +71,18 @@ const resolveRegularFile = (rawPath: string | null): {
   return { requestedPath: trimmed, realPath, stat, name, ext };
 };
 
-const readBoundedBytes = (filePath: string, maxBytes: number): { buffer: Buffer; truncated: boolean } => {
-  const fd = fs.openSync(filePath, "r");
+const readBoundedBytes = async (
+  filePath: string,
+  maxBytes: number,
+): Promise<{ buffer: Buffer; truncated: boolean }> => {
+  const handle = await fs.promises.open(filePath, "r");
   try {
     const chunk = Buffer.allocUnsafe(Math.min(maxBytes + 1, 64 * 1024));
     const chunks: Buffer[] = [];
     let total = 0;
     while (total <= maxBytes) {
       const toRead = Math.min(chunk.length, maxBytes + 1 - total);
-      const bytesRead = fs.readSync(fd, chunk, 0, toRead, total);
+      const { bytesRead } = await handle.read(chunk, 0, toRead, total);
       if (bytesRead <= 0) break;
       chunks.push(Buffer.from(chunk.subarray(0, bytesRead)));
       total += bytesRead;
@@ -87,7 +91,7 @@ const readBoundedBytes = (filePath: string, maxBytes: number): { buffer: Buffer;
     const combined = Buffer.concat(chunks, Math.min(total, maxBytes));
     return { buffer: combined, truncated };
   } finally {
-    fs.closeSync(fd);
+    await handle.close();
   }
 };
 
@@ -106,7 +110,7 @@ export const filePreviewRoutes: readonly ApiRoute[] = [
     pattern: "/api/file-preview",
     policy: routePolicy("file-preview", "GET", "/api/file-preview"),
     handler: async ({ sendJson, url }) => {
-      const file = resolveRegularFile(url.searchParams.get("path"));
+      const file = await resolveRegularFile(url.searchParams.get("path"));
       const imageMime = IMAGE_MIME_BY_EXT[file.ext];
       if (imageMime) {
         if (file.stat.size > MAX_IMAGE_PREVIEW_BYTES) {
@@ -147,7 +151,7 @@ export const filePreviewRoutes: readonly ApiRoute[] = [
         return;
       }
 
-      const { buffer, truncated } = readBoundedBytes(file.realPath, MAX_TEXT_PREVIEW_BYTES);
+      const { buffer, truncated } = await readBoundedBytes(file.realPath, MAX_TEXT_PREVIEW_BYTES);
       if (looksBinary(buffer)) {
         sendJson(
           200,
@@ -195,7 +199,7 @@ export const filePreviewRoutes: readonly ApiRoute[] = [
     pattern: "/api/file-preview/raw",
     policy: routePolicy("file-preview-raw", "GET", "/api/file-preview/raw"),
     handler: async ({ response, url }) => {
-      const file = resolveRegularFile(url.searchParams.get("path"));
+      const file = await resolveRegularFile(url.searchParams.get("path"));
       const imageMime = IMAGE_MIME_BY_EXT[file.ext];
       let mimeType: string | undefined = imageMime;
       let maxBytes = MAX_IMAGE_PREVIEW_BYTES;
@@ -209,10 +213,23 @@ export const filePreviewRoutes: readonly ApiRoute[] = [
       if (file.stat.size > maxBytes) {
         throw new HttpError(413, "file_too_large");
       }
-      const data = fs.readFileSync(file.realPath);
+      // Stream from an open handle so the advertised length always matches
+      // the bytes of the file that was size-checked, even if it is replaced.
+      const handle = await fs.promises.open(file.realPath, "r");
+      let size: number;
+      try {
+        size = (await handle.stat()).size;
+      } catch (error) {
+        await handle.close();
+        throw error;
+      }
+      if (size > maxBytes) {
+        await handle.close();
+        throw new HttpError(413, "file_too_large");
+      }
       const headers: Record<string, string> = {
         "content-type": mimeType,
-        "content-length": String(data.length),
+        "content-length": String(size),
         "content-disposition": `inline; filename="${safeInlineFilename(file.name)}"`,
         "cache-control": "no-store",
         "x-content-type-options": "nosniff",
@@ -220,7 +237,17 @@ export const filePreviewRoutes: readonly ApiRoute[] = [
       if (mimeType === "image/svg+xml") {
         headers["content-security-policy"] = "sandbox";
       }
-      response.writeHead(200, headers).end(data);
+      response.writeHead(200, headers);
+      if (size === 0) {
+        await handle.close();
+        response.end();
+        return;
+      }
+      try {
+        await pipeline(handle.createReadStream({ start: 0, end: size - 1, autoClose: true }), response);
+      } catch {
+        response.destroy();
+      }
     },
   },
 ];
