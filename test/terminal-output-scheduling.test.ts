@@ -55,9 +55,9 @@ test("interactive output coalescer flushes leading chunk immediately and coalesc
   const scheduler = createFrameScheduler();
   const timers = new Map<number, () => void>();
   let nextTimer = 1;
-  const flushed: string[] = [];
+  const flushed: Array<{ text: string; fromFrame: boolean }> = [];
   const coalescer = createInteractiveOutputCoalescer({
-    flush: (text) => flushed.push(text),
+    flush: (text, fromFrame) => flushed.push({ text, fromFrame }),
     setTimer: (cb) => {
       const id = nextTimer++;
       timers.set(id, cb);
@@ -69,23 +69,31 @@ test("interactive output coalescer flushes leading chunk immediately and coalesc
 
   // Leading-edge interactive chunk flushes immediately with 0ms delay.
   coalescer.push("a", 0);
-  assert.deepEqual(flushed, ["a"]);
+  assert.deepEqual(flushed, [{ text: "a", fromFrame: false }]);
   assert.equal(scheduler.pendingFrames(), 1);
 
-  // Burst chunks arriving within the same frame coalesce into one single write.
+  // Burst chunks arriving within the same frame coalesce into one single write
+  // marked fromFrame=true so the renderer paints in the same animation frame.
   coalescer.push("b", 0);
   coalescer.push("c", 0);
   coalescer.push("d", 0);
-  assert.deepEqual(flushed, ["a"]);
+  assert.deepEqual(flushed, [{ text: "a", fromFrame: false }]);
 
   scheduler.runFrame();
-  assert.deepEqual(flushed, ["a", "bcd"]);
+  assert.deepEqual(flushed, [
+    { text: "a", fromFrame: false },
+    { text: "bcd", fromFrame: true },
+  ]);
 
   // After one idle animation frame, the next single keystroke gets the leading-edge fast path again.
   scheduler.runFrame();
   assert.equal(scheduler.pendingFrames(), 0);
   coalescer.push("e", 0);
-  assert.deepEqual(flushed, ["a", "bcd", "e"]);
+  assert.deepEqual(flushed, [
+    { text: "a", fromFrame: false },
+    { text: "bcd", fromFrame: true },
+    { text: "e", fromFrame: false },
+  ]);
 });
 
 test("wheel scrolling coalesces deltas and preserves fractional residuals", () => {

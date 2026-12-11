@@ -808,9 +808,14 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
       contextCopyBridgeTimer = window.setTimeout(clearContextCopyBridge, CONTEXT_COPY_BRIDGE_TIMEOUT_MS);
     };
 
-    const writeTerminalTextNow = (term: Terminal, text: string) => {
+    const writeTerminalTextNow = (term: Terminal, text: string, renderInCurrentFrame = false) => {
       if (!text) return;
       terminalLatency.recordWrite(pane.id, performance.now());
+      // When already executing inside a requestAnimationFrame flush, paint in
+      // this exact frame instead of scheduling a second rAF (+16.7ms hop).
+      if (renderInCurrentFrame && activeRef.current && !replayingTerminalOutput) {
+        (term as unknown as { awaitingEcho?: boolean }).awaitingEcho = true;
+      }
       writeTerminalOutput(
         term,
         outputCarryRef,
@@ -826,7 +831,7 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
     const ensureOutputCoalescer = (term: Terminal) => {
       if (!outputCoalescer) {
         outputCoalescer = createInteractiveOutputCoalescer({
-          flush: (text) => writeTerminalTextNow(term, text),
+          flush: (text, fromFrame) => writeTerminalTextNow(term, text, fromFrame),
           setTimer: (callback, delayMs) => window.setTimeout(callback, delayMs),
           clearTimer: (timer) => window.clearTimeout(timer),
           requestFrame: (callback) => window.requestAnimationFrame(callback),

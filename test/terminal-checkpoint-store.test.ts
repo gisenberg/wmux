@@ -122,3 +122,29 @@ test("checkpoint pruning removes panes no longer present in state", () => {
     fs.rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test("scheduled checkpoints persist asynchronously without blocking and skip identical writes", async () => {
+  const directory = privateTempDirectory(
+    path.join(os.tmpdir(), "wmux-checkpoint-async-"),
+  );
+  try {
+    const store = new TerminalCheckpointStore(directory, 10);
+    store.schedule("pane-async", "raw-pty", () => checkpoint("async-one"));
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    assert.deepEqual(
+      store.load("pane-async", "raw-pty"),
+      checkpoint("async-one"),
+    );
+    const checkpointPath = path.join(
+      directory,
+      fs.readdirSync(directory).find((entry) => entry.endsWith(".json"))!,
+    );
+    assertPrivateFile(checkpointPath);
+    const mtimeBefore = fs.statSync(checkpointPath).mtimeMs;
+    store.schedule("pane-async", "raw-pty", () => checkpoint("async-one"));
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    assert.equal(fs.statSync(checkpointPath).mtimeMs, mtimeBefore);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});

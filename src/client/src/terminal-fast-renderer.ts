@@ -82,10 +82,18 @@ interface InternalCanvasRenderer {
   devicePixelRatio?: number;
   theme?: Required<ITheme>;
   hoveredHyperlinkId?: number;
+  hoveredLinkRange?: { startX: number; startY: number; endX: number; endY: number } | null;
+  currentSelectionCoords?: { startRow: number; endRow: number } | null;
+  currentDirectPlacements?: unknown[];
+  kittyDamagedRows?: Set<number>;
+  lastViewportY?: number;
   isInSelection?(col: number, row: number): boolean;
   isInHoveredLinkRange?(col: number, row: number): boolean;
   renderLine?(cells: GhosttyCell[], row: number, cols: number): void;
   renderCellText?(cell: GhosttyCell, col: number, row: number, fgOverride?: string): void;
+  renderCursor?(x: number, y: number, style?: string, line?: GhosttyCell[] | null): void;
+  resize?(cols: number, rows: number): void;
+  clear?(): void;
 }
 
 export interface BackgroundRun {
@@ -106,7 +114,57 @@ const isSemiTransparentColor = (color: string): boolean =>
   || color.startsWith("hsla(")
   || (color.startsWith("#") && (color.length === 5 || color.length === 9));
 
-const rgbString = (r: number, g: number, b: number): string => `rgb(${r},${g},${b})`;
+const RGB_CACHE_MAX = 4096;
+const rgbCssCache = new Map<number, string>();
+
+const rgbStringFromKey = (key: number, r: number, g: number, b: number): string => {
+  let cached = rgbCssCache.get(key);
+  if (cached !== undefined) return cached;
+  if (rgbCssCache.size >= RGB_CACHE_MAX) rgbCssCache.clear();
+  cached = `rgb(${r},${g},${b})`;
+  rgbCssCache.set(key, cached);
+  return cached;
+};
+
+const rgbString = (r: number, g: number, b: number): string =>
+  rgbStringFromKey((r << 16) | (g << 8) | b, r, g, b);
+
+// Sentinel negative color keys for default/theme colors in zero-alloc lookups.
+const COLOR_KEY_DEFAULT_BG = -1;
+const COLOR_KEY_DEFAULT_FG = -2;
+const COLOR_KEY_SELECTION_BG = -3;
+const COLOR_KEY_SELECTION_FG = -4;
+
+/**
+ * Computes a fast 32-bit FNV-1a visual fingerprint for a terminal row.
+ * Used to skip redundant Canvas 2D repaints when a full-screen TUI redraws
+ * unchanged rows or when ghostty-web marks clean neighbor rows (d-1/d+1).
+ */
+export const computeRowVisualHash = (cells: readonly GhosttyCell[], cols: number): number => {
+  let h = 0x811c9dc5;
+  const len = Math.min(cells.length, cols);
+  h = Math.imul(h ^ len, 0x01000193);
+  for (let i = 0; i < len; i += 1) {
+    const cell = cells[i]!;
+    // Pack codepoint, flags, width, grapheme_len, hyperlink_id, and default flags.
+    const meta =
+      ((cell.flags & 0xff) << 8)
+      | ((cell.width & 0x3) << 6)
+      | ((cell.grapheme_len & 0x7) << 3)
+      | (cell.fgIsDefault ? 4 : 0)
+      | (cell.bgIsDefault ? 2 : 0)
+      | (cell.hyperlink_id > 0 ? 1 : 0);
+    h = Math.imul(h ^ (cell.codepoint | 0), 0x01000193);
+    h = Math.imul(h ^ meta, 0x01000193);
+    if (!cell.fgIsDefault) {
+      h = Math.imul(h ^ ((cell.fg_r << 16) | (cell.fg_g << 8) | cell.fg_b), 0x01000193);
+    }
+    if (!cell.bgIsDefault) {
+      h = Math.imul(h ^ ((cell.bg_r << 16) | (cell.bg_g << 8) | cell.bg_b), 0x01000193);
+    }
+  }
+  return h >>> 0;
+};
 
 const quotedFontFamily = (fontFamily: string): string =>
   fontFamily
@@ -591,34 +649,70 @@ const installGlyphAtlasRenderer = (
 
   const origRenderLine = renderer.renderLine.bind(renderer);
   const origRenderCellText = renderer.renderCellText.bind(renderer);
+  const origRenderCursor = typeof renderer.renderCursor === "function" ? renderer.renderCursor.bind(renderer) : null;
+  const origResize = typeof renderer.resize === "function" ? renderer.resize.bind(renderer) : null;
+  const origClear = typeof renderer.clear === "function" ? renderer.clear.bind(renderer) : null;
 
   const atlasCanvas = document.createElement("canvas");
   const atlasCtx = atlasCanvas.getContext("2d", { alpha: true });
   if (!atlasCtx) return null;
 
-  const glyphSlots = new Map<string, number>();
+  // Two-level integer-keyed glyph cache: (codepoint<<2 | styleBits) -> (fgColorKey -> slot)
+  // Avoids all per-cell string concatenation on the hot loop.
+  const glyphSlots = new Map<number, Map<number, number>>();
   let nextSlot = 0;
   let atlasKey = "";
   let slotWidthPx = 0;
   let slotHeightPx = 0;
   let slotDrawWidthCss = 0;
   let slotDrawHeightCss = 0;
-  let atlasDpr = 1;
   let atlasFontRegular = "";
   let atlasFontBold = "";
   let lastAtlasFont = "";
   let lastAtlasFill = "";
+
+  // Per-row visual hashes to skip painting unchanged rows on full-screen TUI redraws.
+  let rowHashes = new Uint32Array(0);
+  let rowHashValid = new Uint8Array(0);
+  let lastThemeKey = "";
+
+  const invalidateRowHashes = () => {
+    rowHashValid.fill(0);
+  };
+
+  const invalidateRow = (row: number) => {
+    if (row >= 0 && row < rowHashValid.length) {
+      rowHashValid[row] = 0;
+    }
+  };
+
+  const ensureRowHashCapacity = (row: number) => {
+    if (row < rowHashes.length) return;
+    const nextLen = Math.max(row + 16, rowHashes.length * 2, 64);
+    const nextHashes = new Uint32Array(nextLen);
+    const nextValid = new Uint8Array(nextLen);
+    nextHashes.set(rowHashes);
+    nextValid.set(rowHashValid);
+    rowHashes = nextHashes;
+    rowHashValid = nextValid;
+  };
 
   const ensureAtlasConfig = (
     metrics: FontMetrics,
     fontSize: number,
     fontFamily: string,
     dpr: number,
+    theme: Required<ITheme>,
   ) => {
+    const themeKey = `${theme.background}|${theme.foreground}|${theme.selectionBackground}|${theme.selectionForeground}`;
+    if (themeKey !== lastThemeKey) {
+      lastThemeKey = themeKey;
+      invalidateRowHashes();
+    }
     const key = `${fontSize}|${fontFamily}|${metrics.width.toFixed(3)}|${metrics.height.toFixed(3)}|${metrics.baseline.toFixed(3)}|${dpr.toFixed(3)}`;
     if (key === atlasKey) return;
     atlasKey = key;
-    atlasDpr = dpr;
+    invalidateRowHashes();
     // +1px horizontal padding protects bold overhangs without touching neighbor slots.
     slotWidthPx = Math.max(1, Math.ceil((metrics.width + 1) * dpr));
     slotHeightPx = Math.max(1, Math.ceil(metrics.height * dpr));
@@ -642,15 +736,20 @@ const installGlyphAtlasRenderer = (
     codepoint: number,
     bold: boolean,
     faint: boolean,
+    fgKey: number,
     fgColor: string,
     baseline: number,
   ): number => {
-    const key = `${codepoint}|${bold ? 1 : 0}${faint ? 1 : 0}|${fgColor}`;
-    const existing = glyphSlots.get(key);
-    if (existing !== undefined) return existing;
+    const glyphKey = (codepoint << 2) | (bold ? 1 : 0) | (faint ? 2 : 0);
+    let byColor = glyphSlots.get(glyphKey);
+    if (byColor !== undefined) {
+      const existing = byColor.get(fgKey);
+      if (existing !== undefined) return existing;
+    }
 
     if (nextSlot >= ATLAS_CAPACITY) {
       glyphSlots.clear();
+      byColor = undefined;
       atlasCtx.save();
       atlasCtx.setTransform(1, 0, 0, 1, 0, 0);
       atlasCtx.clearRect(0, 0, atlasCanvas.width, atlasCanvas.height);
@@ -676,9 +775,36 @@ const installGlyphAtlasRenderer = (
     atlasCtx.fillText(String.fromCodePoint(codepoint), sx, sy + baseline);
     if (faint) atlasCtx.globalAlpha = 1;
 
-    glyphSlots.set(key, slot);
+    if (byColor === undefined) {
+      byColor = new Map<number, number>();
+      glyphSlots.set(glyphKey, byColor);
+    }
+    byColor.set(fgKey, slot);
     return slot;
   };
+
+  if (origRenderCursor) {
+    renderer.renderCursor = (x, y, style, line) => {
+      // Any row painted with a cursor must always repaint on the next pass so
+      // cursor movement or blink never leaves a stale ghost behind.
+      invalidateRow(y);
+      origRenderCursor(x, y, style, line);
+    };
+  }
+
+  if (origResize) {
+    renderer.resize = (cols, rows) => {
+      invalidateRowHashes();
+      origResize(cols, rows);
+    };
+  }
+
+  if (origClear) {
+    renderer.clear = () => {
+      invalidateRowHashes();
+      origClear();
+    };
+  }
 
   renderer.renderLine = (cells: GhosttyCell[], row: number, cols: number) => {
     const ctx = renderer.ctx;
@@ -692,48 +818,134 @@ const installGlyphAtlasRenderer = (
     const fontSize = renderer.fontSize ?? 14;
     const fontFamily = renderer.fontFamily ?? "monospace";
     const dpr = renderer.devicePixelRatio ?? 1;
-    ensureAtlasConfig(metrics, fontSize, fontFamily, dpr);
+    ensureAtlasConfig(metrics, fontSize, fontFamily, dpr, theme);
+
+    const sel = renderer.currentSelectionCoords;
+    const rowHasSelection = Boolean(sel && row >= sel.startRow && row <= sel.endRow);
+    const linkRange = renderer.hoveredLinkRange;
+    const rowHasHoveredRange = Boolean(linkRange && row >= linkRange.startY && row <= linkRange.endY);
+    const hoveredHyperlinkId = renderer.hoveredHyperlinkId ?? 0;
+    const rowHasKitty = Boolean(
+      (renderer.currentDirectPlacements && renderer.currentDirectPlacements.length > 0)
+      || renderer.kittyDamagedRows?.has(row),
+    );
+    const scrolled = (renderer.lastViewportY ?? 0) > 0;
+
+    // Fast path: skip repainting rows whose visual content is identical to the
+    // previous frame (major win on full-screen TUI redraws & d-1/d+1 neighbors).
+    const canHashSkip =
+      !rowHasSelection
+      && !rowHasHoveredRange
+      && hoveredHyperlinkId === 0
+      && !rowHasKitty
+      && !scrolled;
+
+    ensureRowHashCapacity(row);
+    let rowHash = 0;
+    if (canHashSkip) {
+      rowHash = computeRowVisualHash(cells, cols);
+      if (rowHashValid[row] === 1 && rowHashes[row] === rowHash) {
+        return;
+      }
+    } else {
+      rowHashValid[row] = 0;
+    }
 
     const rowY = row * metrics.height;
     const rowWidth = cols * metrics.width;
+    const cellW = metrics.width;
+    const cellH = metrics.height;
     const defaultBg = theme.background ?? "#000000";
     const defaultFg = theme.foreground ?? "#d4d4d4";
+    const selectionBg = theme.selectionBackground ?? "#264f78";
     const selectionFg = theme.selectionForeground ?? defaultFg;
-    const isInSelection = renderer.isInSelection
+    const isInSelection = rowHasSelection && renderer.isInSelection
       ? (col: number, r: number) => renderer.isInSelection!(col, r)
-      : () => false;
-    const isInHoveredLinkRange = renderer.isInHoveredLinkRange
+      : null;
+    const isInHoveredLinkRange = rowHasHoveredRange && renderer.isInHoveredLinkRange
       ? (col: number, r: number) => renderer.isInHoveredLinkRange!(col, r)
-      : () => false;
-    const hoveredHyperlinkId = renderer.hoveredHyperlinkId ?? 0;
+      : null;
 
-    // Pass 1: Background fill (clear only if theme background is translucent) + merged runs.
+    // Pass 1: Background fill + zero-allocation inline merged background runs.
     if (isSemiTransparentColor(defaultBg)) {
-      ctx.clearRect(0, rowY, rowWidth, metrics.height);
+      ctx.clearRect(0, rowY, rowWidth, cellH);
     }
     ctx.fillStyle = defaultBg;
-    ctx.fillRect(0, rowY, rowWidth, metrics.height);
+    ctx.fillRect(0, rowY, rowWidth, cellH);
 
-    const bgRuns = mergeBackgroundRuns(cells, row, theme, isInSelection);
-    for (let i = 0; i < bgRuns.length; i += 1) {
-      const run = bgRuns[i]!;
-      ctx.fillStyle = run.color;
-      ctx.fillRect(run.startCol * metrics.width, rowY, run.spanCols * metrics.width, metrics.height);
+    let runStart = -1;
+    let runSpan = 0;
+    let runColorKey = COLOR_KEY_DEFAULT_BG;
+    let runColorCss = defaultBg;
+    let lastFillCss = defaultBg;
+
+    const flushBgRun = () => {
+      if (runStart >= 0 && runSpan > 0) {
+        if (lastFillCss !== runColorCss) {
+          ctx.fillStyle = runColorCss;
+          lastFillCss = runColorCss;
+        }
+        ctx.fillRect(runStart * cellW, rowY, runSpan * cellW, cellH);
+      }
+      runStart = -1;
+      runSpan = 0;
+      runColorKey = COLOR_KEY_DEFAULT_BG;
+    };
+
+    const len = cells.length;
+    for (let col = 0; col < len; col += 1) {
+      const cell = cells[col];
+      if (!cell || cell.width === 0) continue;
+
+      let bgKey = COLOR_KEY_DEFAULT_BG;
+      let bgCss = defaultBg;
+      if (isInSelection && isInSelection(col, row)) {
+        bgKey = COLOR_KEY_SELECTION_BG;
+        bgCss = selectionBg;
+      } else if (cell.flags & CellFlags.INVERSE) {
+        if (cell.fgIsDefault) {
+          bgKey = COLOR_KEY_DEFAULT_FG;
+          bgCss = defaultFg;
+        } else {
+          bgKey = (cell.fg_r << 16) | (cell.fg_g << 8) | cell.fg_b;
+          bgCss = rgbStringFromKey(bgKey, cell.fg_r, cell.fg_g, cell.fg_b);
+        }
+      } else if (!cell.bgIsDefault) {
+        bgKey = (cell.bg_r << 16) | (cell.bg_g << 8) | cell.bg_b;
+        bgCss = rgbStringFromKey(bgKey, cell.bg_r, cell.bg_g, cell.bg_b);
+      }
+
+      if (bgKey === COLOR_KEY_DEFAULT_BG || bgCss === defaultBg) {
+        flushBgRun();
+        continue;
+      }
+
+      if (runStart >= 0 && runColorKey === bgKey && runStart + runSpan === col) {
+        runSpan += cell.width;
+      } else {
+        flushBgRun();
+        runStart = col;
+        runSpan = cell.width;
+        runColorKey = bgKey;
+        runColorCss = bgCss;
+      }
     }
+    flushBgRun();
 
     // Pass 2: Glyph atlas blits for standard cells, stock fallback for complex/special cells.
     const underlineY = rowY + metrics.baseline + 2;
-    const strikeY = rowY + metrics.height / 2;
+    const strikeY = rowY + cellH / 2;
     let lastStrokeStyle = "";
+    let usedFallback = false;
 
-    for (let col = 0; col < cells.length; col += 1) {
+    for (let col = 0; col < len; col += 1) {
       const cell = cells[col];
       if (!cell || cell.width === 0) continue;
       if (cell.flags & CellFlags.INVISIBLE) continue;
 
       const cp = cell.codepoint || 32;
-      const hoveredOsc8 = cell.hyperlink_id > 0 && cell.hyperlink_id === hoveredHyperlinkId;
-      const hoveredRegex = isInHoveredLinkRange(col, row);
+      const hoveredOsc8 = hoveredHyperlinkId > 0 && cell.hyperlink_id === hoveredHyperlinkId;
+      const hoveredRegex = isInHoveredLinkRange !== null && isInHoveredLinkRange(col, row);
       const hasDecoration =
         (cell.flags & (CellFlags.UNDERLINE | CellFlags.STRIKETHROUGH)) !== 0
         || hoveredOsc8
@@ -742,29 +954,41 @@ const installGlyphAtlasRenderer = (
       if (cp === 32 && cell.grapheme_len === 0 && !hasDecoration) continue;
 
       if (!canUseAtlasGlyph(cell)) {
-        // Complex glyph, italic, wide char, block element, powerline, or space with decoration.
         if (cp !== 32 || cell.grapheme_len > 0) {
           origRenderCellText(cell, col, row);
           lastStrokeStyle = "";
+          usedFallback = true;
           continue;
         }
       }
 
-      const cellX = col * metrics.width;
-      const selected = isInSelection(col, row);
+      const cellX = col * cellW;
+      const selected = isInSelection !== null && isInSelection(col, row);
+      let fgKey: number;
       let fgColor: string;
       if (selected) {
+        fgKey = COLOR_KEY_SELECTION_FG;
         fgColor = selectionFg;
       } else if (cell.flags & CellFlags.INVERSE) {
-        fgColor = cell.bgIsDefault ? defaultBg : rgbString(cell.bg_r, cell.bg_g, cell.bg_b);
+        if (cell.bgIsDefault) {
+          fgKey = COLOR_KEY_DEFAULT_BG;
+          fgColor = defaultBg;
+        } else {
+          fgKey = (cell.bg_r << 16) | (cell.bg_g << 8) | cell.bg_b;
+          fgColor = rgbStringFromKey(fgKey, cell.bg_r, cell.bg_g, cell.bg_b);
+        }
+      } else if (cell.fgIsDefault) {
+        fgKey = COLOR_KEY_DEFAULT_FG;
+        fgColor = defaultFg;
       } else {
-        fgColor = cell.fgIsDefault ? defaultFg : rgbString(cell.fg_r, cell.fg_g, cell.fg_b);
+        fgKey = (cell.fg_r << 16) | (cell.fg_g << 8) | cell.fg_b;
+        fgColor = rgbStringFromKey(fgKey, cell.fg_r, cell.fg_g, cell.fg_b);
       }
 
       if (cp !== 32) {
         const bold = (cell.flags & CellFlags.BOLD) !== 0;
         const faint = (cell.flags & CellFlags.FAINT) !== 0;
-        const slot = getOrRasterizeSlot(cp, bold, faint, fgColor, metrics.baseline);
+        const slot = getOrRasterizeSlot(cp, bold, faint, fgKey, fgColor, metrics.baseline);
         const sxPx = (slot % ATLAS_COLS) * slotWidthPx;
         const syPx = Math.floor(slot / ATLAS_COLS) * slotHeightPx;
         ctx.drawImage(
@@ -781,7 +1005,7 @@ const installGlyphAtlasRenderer = (
       }
 
       if (hasDecoration) {
-        const cellW = metrics.width * cell.width;
+        const drawW = cellW * cell.width;
         ctx.lineWidth = 1;
         if (cell.flags & CellFlags.UNDERLINE) {
           if (lastStrokeStyle !== fgColor) {
@@ -790,7 +1014,7 @@ const installGlyphAtlasRenderer = (
           }
           ctx.beginPath();
           ctx.moveTo(cellX, underlineY);
-          ctx.lineTo(cellX + cellW, underlineY);
+          ctx.lineTo(cellX + drawW, underlineY);
           ctx.stroke();
         }
         if (cell.flags & CellFlags.STRIKETHROUGH) {
@@ -800,7 +1024,7 @@ const installGlyphAtlasRenderer = (
           }
           ctx.beginPath();
           ctx.moveTo(cellX, strikeY);
-          ctx.lineTo(cellX + cellW, strikeY);
+          ctx.lineTo(cellX + drawW, strikeY);
           ctx.stroke();
         }
         if (hoveredOsc8 || hoveredRegex) {
@@ -810,21 +1034,33 @@ const installGlyphAtlasRenderer = (
           }
           ctx.beginPath();
           ctx.moveTo(cellX, underlineY);
-          ctx.lineTo(cellX + cellW, underlineY);
+          ctx.lineTo(cellX + drawW, underlineY);
           ctx.stroke();
         }
       }
+    }
+
+    if (canHashSkip && !usedFallback) {
+      rowHashes[row] = rowHash;
+      rowHashValid[row] = 1;
+    } else {
+      rowHashValid[row] = 0;
     }
   };
 
   return {
     invalidate: () => {
       atlasKey = "";
+      invalidateRowHashes();
       glyphSlots.clear();
       nextSlot = 0;
     },
     dispose: () => {
       renderer.renderLine = origRenderLine;
+      if (origRenderCursor) renderer.renderCursor = origRenderCursor;
+      if (origResize) renderer.resize = origResize;
+      if (origClear) renderer.clear = origClear;
+      invalidateRowHashes();
       glyphSlots.clear();
       atlasCanvas.width = 0;
       atlasCanvas.height = 0;

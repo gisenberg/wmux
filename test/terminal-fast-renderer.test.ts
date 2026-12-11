@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { CellFlags, type GhosttyCell } from "ghostty-web";
-import { canUseAtlasGlyph, mergeBackgroundRuns } from "../src/client/src/terminal-fast-renderer.js";
+import { canUseAtlasGlyph, computeRowVisualHash, mergeBackgroundRuns } from "../src/client/src/terminal-fast-renderer.js";
 
 const makeCell = (overrides: Partial<GhosttyCell> = {}): GhosttyCell => ({
   codepoint: "a".codePointAt(0)!,
@@ -60,4 +60,26 @@ test("mergeBackgroundRuns coalesces contiguous non-default, inverse, and selecte
     { startCol: 4, spanCols: 2, color: "#eeeeee" },
     { startCol: 6, spanCols: 2, color: "#264f78" },
   ]);
+});
+
+test("computeRowVisualHash matches identical rows and detects content, color, and flag changes", () => {
+  const base = [makeCell({ codepoint: 65 }), makeCell({ codepoint: 66 }), makeCell({ codepoint: 32 })];
+  const same = [makeCell({ codepoint: 65 }), makeCell({ codepoint: 66 }), makeCell({ codepoint: 32 })];
+  const diffChar = [makeCell({ codepoint: 65 }), makeCell({ codepoint: 67 }), makeCell({ codepoint: 32 })];
+  const diffColor = [
+    makeCell({ codepoint: 65, fgIsDefault: false, fg_r: 255, fg_g: 0, fg_b: 0 }),
+    makeCell({ codepoint: 66 }),
+    makeCell({ codepoint: 32 }),
+  ];
+  const diffFlag = [
+    makeCell({ codepoint: 65, flags: CellFlags.BOLD }),
+    makeCell({ codepoint: 66 }),
+    makeCell({ codepoint: 32 }),
+  ];
+
+  const hBase = computeRowVisualHash(base, 3);
+  assert.equal(computeRowVisualHash(same, 3), hBase);
+  assert.notEqual(computeRowVisualHash(diffChar, 3), hBase);
+  assert.notEqual(computeRowVisualHash(diffColor, 3), hBase);
+  assert.notEqual(computeRowVisualHash(diffFlag, 3), hBase);
 });

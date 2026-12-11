@@ -231,7 +231,7 @@ export const terminalOutputDelay = (
 };
 
 export interface InteractiveOutputCoalescerOptions {
-  flush: (text: string) => void;
+  flush: (text: string, fromFrame: boolean) => void;
   setTimer: (callback: () => void, delayMs: number) => number;
   clearTimer: (timer: number) => void;
   requestFrame: (callback: () => void) => number;
@@ -251,8 +251,8 @@ export interface InteractiveOutputCoalescer {
  *  - The first chunk after an idle frame flushes immediately (0 ms latency) and
  *    arms a 1-frame rAF gate.
  *  - Any further chunks arriving before that frame completes are coalesced and
- *    written in one single batch on the next rAF so rapid key-repeat or
- *    multi-chunk TUI redraws can never snowball into a multi-second backlog.
+ *    written in one single batch on the next rAF (passing fromFrame=true so the
+ *    caller can paint in the same animation frame without a second rAF hop).
  */
 export const createInteractiveOutputCoalescer = ({
   flush,
@@ -276,23 +276,23 @@ export const createInteractiveOutputCoalescer = ({
     }
   };
 
-  const drainQueued = () => {
+  const drainQueued = (fromFrame: boolean) => {
     const text = queued;
     queued = "";
-    if (text) flush(text);
+    if (text) flush(text, fromFrame);
   };
 
   const onFrame = () => {
     frame = undefined;
     if (!queued) return;
-    drainQueued();
+    drainQueued(true);
     // Keep coalescing at 1 flush per animation frame while bursts continue.
     frame = requestFrame(onFrame);
   };
 
   const onTimer = () => {
     timer = undefined;
-    drainQueued();
+    drainQueued(false);
   };
 
   return {
@@ -305,7 +305,7 @@ export const createInteractiveOutputCoalescer = ({
           timer = undefined;
         }
         if (frame === undefined) {
-          drainQueued();
+          drainQueued(false);
           frame = requestFrame(onFrame);
         }
         return;
@@ -316,7 +316,7 @@ export const createInteractiveOutputCoalescer = ({
     },
     flushNow: () => {
       cancelScheduled();
-      drainQueued();
+      drainQueued(false);
     },
     reset: () => {
       cancelScheduled();
