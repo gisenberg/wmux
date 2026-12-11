@@ -54,7 +54,9 @@ interface PendingCheckpoint {
 
 export class TerminalCheckpointStore {
   private readonly pending = new Map<string, PendingCheckpoint>();
-  private readonly lastSavedData = new Map<string, string>();
+  // Digest of the last persisted snapshot per pane, used to skip identical
+  // rewrites without retaining a second copy of up to 4 MiB of screen data.
+  private readonly lastSavedDigest = new Map<string, string>();
   private readonly writeGeneration = new Map<string, number>();
   private readonly asyncChains = new Map<string, Promise<void>>();
 
@@ -116,7 +118,7 @@ export class TerminalCheckpointStore {
     const pending = this.pending.get(paneId);
     if (pending) clearTimeout(pending.timer);
     this.pending.delete(paneId);
-    this.lastSavedData.delete(paneId);
+    this.lastSavedDigest.delete(paneId);
     this.bumpGeneration(paneId);
     fs.rmSync(this.checkpointPath(paneId), { force: true });
     fs.rmSync(this.backupPath(paneId), { force: true });
@@ -143,10 +145,18 @@ export class TerminalCheckpointStore {
       capturedAt: new Date().toISOString(),
       replay,
     });
-    this.lastSavedData.set(paneId, replay.data);
+    this.lastSavedDigest.set(paneId, snapshotDigest(replay.data));
   }
 
   prune(retainedPaneIds: ReadonlySet<string>): void {
+    for (const paneId of [...this.writeGeneration.keys()]) {
+      if (retainedPaneIds.has(paneId)) continue;
+      // Cancel any in-flight background write so it cannot recreate a pruned
+      // checkpoint, and release the pane's in-memory bookkeeping.
+      this.bumpGeneration(paneId);
+      this.lastSavedDigest.delete(paneId);
+      if (!this.asyncChains.has(paneId)) this.writeGeneration.delete(paneId);
+    }
     if (!fs.existsSync(this.directory)) return;
     for (const entry of fs.readdirSync(this.directory, {
       withFileTypes: true,
@@ -215,7 +225,8 @@ export class TerminalCheckpointStore {
     ) {
       return;
     }
-    if (this.lastSavedData.get(paneId) === replay.data) {
+    const digest = snapshotDigest(replay.data);
+    if (this.lastSavedDigest.get(paneId) === digest) {
       return;
     }
 
@@ -234,7 +245,7 @@ export class TerminalCheckpointStore {
         if (this.writeGeneration.get(paneId) !== generation) return;
         await this.writeEnvelopeAsync(envelope, generation);
         if (this.writeGeneration.get(paneId) === generation) {
-          this.lastSavedData.set(paneId, replay.data);
+          this.lastSavedDigest.set(paneId, digest);
         }
       })
       .catch((error) => {
@@ -288,7 +299,10 @@ export class TerminalCheckpointStore {
         await fs.promises.rm(temporaryPath, { force: true });
         return;
       }
-      await fs.promises.rename(temporaryPath, checkpointPath);
+      // Rename synchronously in the same tick as the generation check so a
+      // later save(), delete(), or prune() cannot run between the check and
+      // the rename and then be overwritten by this older snapshot.
+      fs.renameSync(temporaryPath, checkpointPath);
     } catch (error) {
       await fs.promises.rm(temporaryPath, { force: true }).catch(() => undefined);
       throw error;
@@ -360,6 +374,9 @@ export class TerminalCheckpointStore {
 
 const paneFileName = (paneId: string): string =>
   crypto.createHash("sha256").update(paneId).digest("hex");
+
+const snapshotDigest = (data: string): string =>
+  crypto.createHash("sha256").update(data).digest("hex");
 
 const formatError = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
