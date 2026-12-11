@@ -75,6 +75,7 @@ import { compactMiddlePath, normalizeUserPath } from "./path-display";
 import { formatSessionReference } from "./session-reference";
 import { ScreenStreamViewer } from "./ScreenStream";
 import { PreviewSidePanel, type WorkspacePreviewEntry } from "./PreviewSidePanel";
+import { quoteStagedImagePath } from "./clipboard-images";
 import {
   isSidePanelWebLinkUrl,
   openTerminalLinkUrl,
@@ -680,6 +681,10 @@ export function AppShell() {
   );
   const activeTab = activeWorkspace?.tabs.find((tab) => tab.id === activeWorkspace.activeTabId) ?? activeWorkspace?.tabs[0];
   const activePane = activeTab?.panes.find((pane) => pane.id === activeTab.activePaneId) ?? activeTab?.panes[0];
+  const activeTabIdRef = useRef<string | null>(null);
+  activeTabIdRef.current = activeTab?.id ?? null;
+  const activePaneIdRef = useRef<string | null>(null);
+  activePaneIdRef.current = activePane?.id ?? null;
   const activeTabKey = activeWorkspace && activeTab ? mountedTabViewKey(activeWorkspace.id, activeTab.id) : null;
   const tabViewsByKey = useMemo(() => {
     const views = new Map<string, MountedTabView>();
@@ -1670,6 +1675,46 @@ export function AppShell() {
     }
   };
 
+  const handleInsertAnnotatedImage = useCallback(async (blob: Blob): Promise<void> => {
+    const workspaceId = activeWorkspaceIdRef.current;
+    const tabId = activeTabIdRef.current;
+    const paneId = activePaneIdRef.current;
+    if (!paneId) {
+      throw new Error("No active terminal pane");
+    }
+    let staged;
+    try {
+      staged = await api.stagePanePasteImage(paneId, blob);
+    } catch (error) {
+      const code = error instanceof Error ? error.message : "paste_image_stage_failed";
+      const detail =
+        code === "paste_image_target_unsupported"
+          ? "Active pane does not support image staging"
+          : code === "paste_image_pane_not_live"
+            ? "Active pane is not connected"
+            : code === "paste_image_too_large"
+              ? "Annotated image exceeds the 8 MiB limit"
+              : describeActionError(error);
+      throw new Error(detail);
+    }
+    let quotedPath: string;
+    try {
+      quotedPath = quoteStagedImagePath(staged.targetPath);
+    } catch (error) {
+      await api.discardPanePasteImage(paneId, staged.stageId).catch(() => undefined);
+      throw error;
+    }
+    try {
+      await refresh(await api.sendPaneInput(paneId, `${quotedPath} `));
+    } catch (error) {
+      await api.discardPanePasteImage(paneId, staged.stageId).catch(() => undefined);
+      throw new Error(`Failed to send path to pane: ${describeActionError(error)}`);
+    }
+    if (workspaceId && tabId) {
+      requestTerminalFocus(workspaceId, tabId);
+    }
+  }, [refresh, requestTerminalFocus]);
+
   const activateWorkspaceAt = (index: number) => {
     if (!state) return;
     const row = displayOrderedWorkspaces[index];
@@ -2567,11 +2612,13 @@ export function AppShell() {
                 <PreviewSidePanel
                   entry={activePreview}
                   draggingResize={previewResizing}
+                  canInsertToPane={Boolean(activePane)}
                   onReload={handleReloadActivePreview}
                   onClose={handleCloseActivePreview}
                   onOpenExternal={handleOpenPreviewExternal}
                   onCopyText={handleCopyPreviewText}
                   onOpenLink={handleOpenPreviewPanelLink}
+                  onInsertAnnotatedImage={handleInsertAnnotatedImage}
                 />
               </>
             ) : null}
