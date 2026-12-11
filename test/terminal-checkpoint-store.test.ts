@@ -148,3 +148,96 @@ test("scheduled checkpoints persist asynchronously without blocking and skip ide
     fs.rmSync(directory, { recursive: true, force: true });
   }
 });
+
+// Runs `interrupt` on the next turn of the event loop after the scheduled
+// background write has captured its snapshot, while that write is in flight.
+const interruptInFlightWrite = async (
+  store: TerminalCheckpointStore,
+  paneId: string,
+  label: string,
+  interrupt: () => void,
+) => {
+  let interrupted: Promise<void> | undefined;
+  store.schedule(paneId, "raw-pty", () => {
+    interrupted = new Promise((resolve) => {
+      setImmediate(() => {
+        interrupt();
+        resolve();
+      });
+    });
+    return checkpoint(label);
+  });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.ok(interrupted, "background write should have started");
+  await interrupted;
+  await new Promise((resolve) => setTimeout(resolve, 150));
+};
+
+test("a synchronous save supersedes an in-flight background checkpoint", async () => {
+  const directory = privateTempDirectory(
+    path.join(os.tmpdir(), "wmux-checkpoint-race-save-"),
+  );
+  try {
+    const store = new TerminalCheckpointStore(directory, 0);
+    await interruptInFlightWrite(store, "pane-race", "stale", () => {
+      store.save("pane-race", "raw-pty", checkpoint("fresh"));
+    });
+    assert.deepEqual(store.load("pane-race", "raw-pty"), checkpoint("fresh"));
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("deleting a pane cancels its in-flight background checkpoint", async () => {
+  const directory = privateTempDirectory(
+    path.join(os.tmpdir(), "wmux-checkpoint-race-delete-"),
+  );
+  try {
+    const store = new TerminalCheckpointStore(directory, 0);
+    await interruptInFlightWrite(store, "pane-deleted", "stale", () => {
+      store.delete("pane-deleted");
+    });
+    assert.equal(store.load("pane-deleted", "raw-pty"), undefined);
+    assert.deepEqual(
+      fs.readdirSync(directory).filter((entry) => !entry.includes(".tmp")),
+      [],
+    );
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("pruning a pane cancels its in-flight background checkpoint", async () => {
+  const directory = privateTempDirectory(
+    path.join(os.tmpdir(), "wmux-checkpoint-race-prune-"),
+  );
+  try {
+    const store = new TerminalCheckpointStore(directory, 0);
+    await interruptInFlightWrite(store, "pane-pruned", "stale", () => {
+      store.prune(new Set());
+    });
+    assert.equal(store.load("pane-pruned", "raw-pty"), undefined);
+    assert.deepEqual(fs.readdirSync(directory), []);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("a pruned pane writes again after its checkpoint is rescheduled", async () => {
+  const directory = privateTempDirectory(
+    path.join(os.tmpdir(), "wmux-checkpoint-prune-rewrite-"),
+  );
+  try {
+    const store = new TerminalCheckpointStore(directory, 0);
+    store.schedule("pane-again", "raw-pty", () => checkpoint("same"));
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    store.prune(new Set());
+    assert.equal(store.load("pane-again", "raw-pty"), undefined);
+    // The identical-snapshot skip must not suppress the rewrite after prune.
+    store.schedule("pane-again", "raw-pty", () => checkpoint("same"));
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    assert.deepEqual(store.load("pane-again", "raw-pty"), checkpoint("same"));
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
