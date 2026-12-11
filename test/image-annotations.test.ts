@@ -9,6 +9,7 @@ import {
   nextCalloutNumber,
   renderAnnotationsToContext,
   strokePxForImage,
+  textFontPxForImage,
   type ImageAnnotation,
 } from "../src/client/src/image-annotations.js";
 
@@ -107,6 +108,16 @@ test("strokePxForImage scales proportionally with image size and preserves thin 
   const medLarge = strokePxForImage("medium", 2400, 1600);
   assert.ok(medLarge > medSmall);
   assert.ok(medLarge <= 14);
+});
+
+test("textFontPxForImage stays compact across resolutions and scales with S/M/L", () => {
+  const s = textFontPxForImage("thin", 1200, 800);
+  const m = textFontPxForImage("medium", 1200, 800);
+  const l = textFontPxForImage("thick", 1200, 800);
+  assert.ok(s < m && m < l);
+  assert.ok(m <= 18);
+  assert.ok(textFontPxForImage("medium", 2560, 1440) <= 24);
+  assert.ok(textFontPxForImage("thin", 480, 320) >= 9);
 });
 
 test("renderAnnotationsToContext renders every annotation kind without error", () => {

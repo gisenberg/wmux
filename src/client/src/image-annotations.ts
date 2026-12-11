@@ -142,6 +142,40 @@ export const strokePxForImage = (
   return Math.min(maxPx, Math.max(minPx, raw));
 };
 
+export const textFontPxForImage = (
+  size: AnnotationStrokeSize,
+  width: number,
+  height: number,
+): number => {
+  const refDim = Math.max(width, height, 320);
+  const multiplier = size === "thin" ? 0.0105 : size === "thick" ? 0.017 : 0.013;
+  const minPx = size === "thin" ? 9 : size === "thick" ? 12 : 10;
+  const maxPx = size === "thin" ? 20 : size === "thick" ? 30 : 24;
+  return Math.round(Math.min(maxPx, Math.max(minPx, refDim * multiplier)));
+};
+
+const wrapTextLines = (
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  maxLineWidth: number,
+): string[] => {
+  const words = text.split(/\s+/).filter(Boolean);
+  if (words.length <= 1) return [text];
+  const lines: string[] = [];
+  let current = words[0]!;
+  for (let i = 1; i < words.length; i += 1) {
+    const candidate = `${current} ${words[i]}`;
+    if (ctx.measureText(candidate).width <= maxLineWidth) {
+      current = candidate;
+    } else {
+      lines.push(current);
+      current = words[i]!;
+    }
+  }
+  lines.push(current);
+  return lines;
+};
+
 const badgeTextColorFor = (hex: string): string => {
   const preset = ANNOTATION_COLORS.find((c) => c.hex.toLowerCase() === hex.toLowerCase());
   return preset ? preset.textColor : "#ffffff";
@@ -270,13 +304,13 @@ export const renderAnnotationsToContext = (
     if (item.kind === "callout") {
       const cx = item.x * width;
       const cy = item.y * height;
-      const radius = Math.max(11, strokeWidth * 3.1);
+      const radius = Math.max(9, Math.min(20, strokeWidth * 2.5));
       ctx.save();
       ctx.beginPath();
       ctx.arc(cx, cy, radius, 0, Math.PI * 2);
       ctx.fillStyle = item.color;
       ctx.fill();
-      ctx.lineWidth = Math.max(2, strokeWidth * 0.6);
+      ctx.lineWidth = Math.max(1.5, strokeWidth * 0.5);
       ctx.strokeStyle = "#101114";
       ctx.stroke();
 
@@ -292,30 +326,38 @@ export const renderAnnotationsToContext = (
     if (item.kind === "text") {
       const label = item.text.trim();
       if (!label) continue;
-      const fontSize = Math.round(Math.max(13, strokeWidth * 3.8));
-      const padX = Math.round(fontSize * 0.55);
-      const padY = Math.round(fontSize * 0.35);
+      const fontSize = textFontPxForImage(item.size, width, height);
+      const padX = Math.max(4, Math.round(fontSize * 0.42));
+      const padY = Math.max(2, Math.round(fontSize * 0.24));
+      const lineHeight = Math.ceil(fontSize * 1.24);
       ctx.save();
-      ctx.font = `700 ${fontSize}px ui-sans-serif, system-ui, -apple-system, sans-serif`;
-      const metrics = ctx.measureText(label);
-      const boxW = Math.ceil(metrics.width) + padX * 2;
-      const boxH = Math.ceil(fontSize * 1.25) + padY * 2;
+      ctx.font = `600 ${fontSize}px ui-sans-serif, system-ui, -apple-system, sans-serif`;
+      const maxLineWidth = Math.max(100, width * 0.44);
+      const lines = wrapTextLines(ctx, label, maxLineWidth);
+      const measuredMax = lines.reduce(
+        (max, line) => Math.max(max, Math.ceil(ctx.measureText(line).width)),
+        0,
+      );
+      const boxW = measuredMax + padX * 2;
+      const boxH = lines.length * lineHeight + padY * 2;
       const rawX = item.x * width;
       const rawY = item.y * height;
       const boxX = Math.min(Math.max(4, rawX), Math.max(4, width - boxW - 4));
       const boxY = Math.min(Math.max(4, rawY - boxH / 2), Math.max(4, height - boxH - 4));
 
-      drawRoundedRectPath(ctx, boxX, boxY, boxW, boxH, Math.max(4, fontSize * 0.28));
+      drawRoundedRectPath(ctx, boxX, boxY, boxW, boxH, Math.max(3, fontSize * 0.24));
       ctx.fillStyle = "rgba(16, 17, 20, 0.88)";
       ctx.fill();
-      ctx.lineWidth = Math.max(1.5, strokeWidth * 0.45);
+      ctx.lineWidth = Math.max(1, Math.min(2, fontSize * 0.09));
       ctx.strokeStyle = item.color;
       ctx.stroke();
 
       ctx.fillStyle = item.color;
       ctx.textAlign = "left";
       ctx.textBaseline = "middle";
-      ctx.fillText(label, boxX + padX, boxY + boxH / 2 + 0.5);
+      for (let i = 0; i < lines.length; i += 1) {
+        ctx.fillText(lines[i]!, boxX + padX, boxY + padY + lineHeight * (i + 0.5));
+      }
       ctx.restore();
     }
   }
