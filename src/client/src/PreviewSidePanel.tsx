@@ -11,12 +11,14 @@ import {
   Image as ImageIcon,
   Maximize2,
   Minimize2,
+  Pencil,
   RefreshCw,
   Table2,
   WrapText,
   X,
 } from "lucide-react";
 import { api, type FilePreviewPayload } from "./api";
+import { ImageAnnotator } from "./ImageAnnotator";
 
 export type WorkspacePreviewEntry =
   | {
@@ -36,11 +38,13 @@ export type WorkspacePreviewEntry =
 export interface PreviewSidePanelProps {
   entry: WorkspacePreviewEntry;
   draggingResize: boolean;
+  canInsertToPane?: boolean;
   onReload: () => void;
   onClose: () => void;
   onOpenExternal: (url: string) => void;
   onCopyText: (text: string) => void;
   onOpenLink: (url: string) => void;
+  onInsertAnnotatedImage?: (blob: Blob) => Promise<void>;
 }
 
 const MAX_CSV_TABLE_ROWS = 2_000;
@@ -804,18 +808,20 @@ const TextPreviewBody = memo(function TextPreviewBody({
 export const PreviewSidePanel = memo(function PreviewSidePanel({
   entry,
   draggingResize,
+  canInsertToPane = false,
   onReload,
   onClose,
   onOpenExternal,
   onCopyText,
   onOpenLink,
+  onInsertAnnotatedImage,
 }: PreviewSidePanelProps) {
   const [filePayload, setFilePayload] = useState<FilePreviewPayload | null>(null);
   const [fileLoading, setFileLoading] = useState(false);
   const [fileError, setFileError] = useState<string | null>(null);
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
-  const [imageDimensions, setImageDimensions] = useState<{ width: number; height: number } | null>(null);
   const [imageActualSize, setImageActualSize] = useState(false);
+  const [imageAnnotating, setImageAnnotating] = useState(false);
   const [viewMode, setViewMode] = useState<"rendered" | "raw">(
     entry.kind === "file" && entry.startLine !== undefined ? "raw" : "rendered",
   );
@@ -857,6 +863,9 @@ export const PreviewSidePanel = memo(function PreviewSidePanel({
     if (entry.kind === "file") {
       setViewMode(entry.startLine !== undefined ? "raw" : "rendered");
       setImageActualSize(false);
+      setImageAnnotating(false);
+    } else {
+      setImageAnnotating(false);
     }
   }, [entry.kind, entryPath, entryStartLine]);
 
@@ -866,7 +875,6 @@ export const PreviewSidePanel = memo(function PreviewSidePanel({
       setFileLoading(false);
       setFileError(null);
       setBlobUrl(null);
-      setImageDimensions(null);
       return;
     }
 
@@ -874,7 +882,6 @@ export const PreviewSidePanel = memo(function PreviewSidePanel({
     let createdObjectUrl: string | null = null;
     setFileLoading(true);
     setFileError(null);
-    setImageDimensions(null);
     setBlobUrl(null);
 
     const load = async () => {
@@ -1046,15 +1053,28 @@ export const PreviewSidePanel = memo(function PreviewSidePanel({
             </button>
           ) : null}
           {entry.kind === "file" && filePayload?.kind === "image" ? (
-            <button
-              type="button"
-              className={`preview-side-panel-btn${imageActualSize ? " active" : ""}`}
-              title={imageActualSize ? "Fit image to panel" : "Show actual size (100%)"}
-              aria-label={imageActualSize ? "Fit image to panel" : "Show actual size (100%)"}
-              onClick={() => setImageActualSize((current) => !current)}
-            >
-              {imageActualSize ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
-            </button>
+            <>
+              <button
+                type="button"
+                className={`preview-side-panel-btn preview-side-panel-mode-btn${imageAnnotating ? " active" : ""}`}
+                title={imageAnnotating ? "Exit annotation mode" : "Annotate image to send feedback"}
+                aria-label={imageAnnotating ? "Exit annotation mode" : "Annotate image"}
+                aria-pressed={imageAnnotating}
+                onClick={() => setImageAnnotating((current) => !current)}
+              >
+                <Pencil size={13} />
+                <span>Annotate</span>
+              </button>
+              <button
+                type="button"
+                className={`preview-side-panel-btn${imageActualSize ? " active" : ""}`}
+                title={imageActualSize ? "Fit image to panel" : "Show actual size (100%)"}
+                aria-label={imageActualSize ? "Fit image to panel" : "Show actual size (100%)"}
+                onClick={() => setImageActualSize((current) => !current)}
+              >
+                {imageActualSize ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
+              </button>
+            </>
           ) : null}
           <button
             type="button"
@@ -1206,32 +1226,20 @@ export const PreviewSidePanel = memo(function PreviewSidePanel({
             wrapLines={wrapLines}
           />
         ) : filePayload?.kind === "image" ? (
-          <div className={`preview-image-stage${imageActualSize ? " actual-size" : ""}`}>
-            {blobUrl ? (
-              <img
-                src={blobUrl}
-                alt={filePayload.name}
-                className={`preview-image-img${imageActualSize ? " actual-size" : ""}`}
-                onLoad={(event) => {
-                  const img = event.currentTarget;
-                  if (img.naturalWidth > 0 && img.naturalHeight > 0) {
-                    setImageDimensions({ width: img.naturalWidth, height: img.naturalHeight });
-                  }
-                }}
-              />
-            ) : (
-              <div className="preview-side-panel-state">Loading image…</div>
-            )}
-            <div className="preview-image-meta">
-              <span>{filePayload.mimeType}</span>
-              <span>{formatByteSize(filePayload.bytes)}</span>
-              {imageDimensions ? (
-                <span>
-                  {imageDimensions.width} × {imageDimensions.height}
-                </span>
-              ) : null}
-            </div>
-          </div>
+          blobUrl ? (
+            <ImageAnnotator
+              src={blobUrl}
+              alt={filePayload.name}
+              mimeType={filePayload.mimeType}
+              bytesLabel={formatByteSize(filePayload.bytes)}
+              actualSize={imageActualSize}
+              annotating={imageAnnotating}
+              canInsertToPane={canInsertToPane}
+              onInsertToPane={onInsertAnnotatedImage}
+            />
+          ) : (
+            <div className="preview-side-panel-state">Loading image…</div>
+          )
         ) : filePayload?.kind === "pdf" ? (
           blobUrl ? (
             <iframe
