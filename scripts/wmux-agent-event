@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import datetime
 import hashlib
 import json
 import os
@@ -217,7 +218,17 @@ _TITLE_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _MAX_TITLE_UTF16_LENGTH = 4096
 _AGY_OBSERVER_TERMINAL_HTTP = frozenset({400, 401, 403, 404, 409})
 _AGY_OBSERVER_MAX_LIFETIME_MS = 24 * 60 * 60 * 1000
-_AGY_OBSERVER_VERSION = 6
+_AGY_OBSERVER_VERSION = 8
+_AGY_BG_TASK_CACHE = {}
+
+_AGY_BG_TASK_START_RE = re.compile(
+    r"^Created At:\s*([^\n]+)\nTool is running as a background task with task id:\s*(\S+)(?:\n|$)"
+)
+_AGY_BG_TASK_DESC_RE = re.compile(r"^Task Description:\s*(.+)$", re.MULTILINE)
+_AGY_BG_TASK_CANCEL_RE = re.compile(r'(?:^|\n)Task\s+"([^"]+)"\s+cancelled\.(?:\s*$|\n)')
+_AGY_BG_TASK_LIST_RE = re.compile(r"You have\s+(\d+)\s+background task\(s\) currently running(?::\s*(\[.*\]))?", re.DOTALL)
+_AGY_BG_TASK_SENDER_RE = re.compile(r"\[Message\][^\n]*?\bsender=(\S+)")
+_AGY_BG_TASK_ITER_RE = re.compile(r"\(iteration\s+(\d+)\)\s*(?:</SYSTEM_MESSAGE>\s*)?$")
 
 
 def is_valid_exact_title(value):
@@ -498,7 +509,8 @@ def is_agy_subagent_in_db(conversation_id, app_data_dir):
     return False if found_summary else None
 
 
-def read_agy_idle_state_in_db(conversation_id, app_data_dir=""):
+def read_agy_db_state(conversation_id, app_data_dir=""):
+    """Return (status_val, not_fully_idle, has_active_descendant), or None if unavailable."""
     if not _AGY_CONVERSATION_ID_RE.fullmatch(conversation_id or ""):
         return None
     base_dir = app_data_dir or os.path.expanduser("~/.gemini/antigravity-cli")
@@ -529,8 +541,6 @@ def read_agy_idle_state_in_db(conversation_id, app_data_dir=""):
             return None
         status_val = str(row[0] or "").strip()
         not_fully_idle = bool(row[1])
-        if status_val != "CASCADE_RUN_STATUS_IDLE" or not_fully_idle:
-            return False
         alive_filter = " AND COALESCE(killed, 0) = 0" if has_killed else ""
         active_expr = (
             "(status != 'CASCADE_RUN_STATUS_IDLE' OR COALESCE(not_fully_idle, 0) != 0)"
@@ -554,7 +564,7 @@ def read_agy_idle_state_in_db(conversation_id, app_data_dir=""):
             """,
             (conversation_id,),
         ).fetchone()
-        return child_active is None
+        return (status_val, not_fully_idle, child_active is not None)
     except sqlite3.Error:
         return None
     finally:
@@ -563,6 +573,216 @@ def read_agy_idle_state_in_db(conversation_id, app_data_dir=""):
                 con.close()
             except sqlite3.Error:
                 pass
+
+
+def read_agy_idle_state_in_db(conversation_id, app_data_dir=""):
+    state = read_agy_db_state(conversation_id, app_data_dir)
+    if state is None:
+        return None
+    status_val, not_fully_idle, has_active_descendant = state
+    return status_val == "CASCADE_RUN_STATUS_IDLE" and not not_fully_idle and not has_active_descendant
+
+
+def _parse_schedule_max_iterations(tool_calls):
+    if not isinstance(tool_calls, list):
+        return None
+    for call in tool_calls:
+        if not isinstance(call, dict) or call.get("name") != "schedule":
+            continue
+        args = call.get("args")
+        if not isinstance(args, dict):
+            continue
+        raw = args.get("MaxIterations")
+        if raw is None:
+            continue
+        try:
+            parsed = int(str(raw).strip().strip('"'))
+            if parsed > 0:
+                return parsed
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
+def _parse_iso_epoch(value):
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        return datetime.datetime.fromisoformat(text).timestamp()
+    except ValueError:
+        return None
+
+
+def _proc_start_epoch(parent_starttime):
+    if parent_starttime is None:
+        return None
+    try:
+        ticks_per_sec = os.sysconf("SC_CLK_TCK")
+        if ticks_per_sec <= 0:
+            return None
+        btime = None
+        with open("/proc/stat", "r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                if line.startswith("btime "):
+                    btime = float(line.split()[1])
+                    break
+        if btime is None:
+            return None
+        return btime + (float(parent_starttime) / float(ticks_per_sec))
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def inspect_agy_background_tasks(transcript_path, conversation_id="", min_created_epoch=None):
+    """Return (has_active_schedule, has_active_other) from agy transcript.jsonl."""
+    if not transcript_path:
+        return (False, False)
+    try:
+        st = os.lstat(transcript_path)
+        if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+            return (False, False)
+    except OSError:
+        return (False, False)
+
+    cache_key = (transcript_path, conversation_id, min_created_epoch)
+    cached = _AGY_BG_TASK_CACHE.get(cache_key)
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return cached[2]
+
+    active_tasks = {}
+    pending_max_iterations = None
+    expected_prefix = f"{conversation_id}/task-" if conversation_id else ""
+    try:
+        with open(transcript_path, "r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                if (
+                    '"schedule"' not in line
+                    and "background task" not in line
+                    and "cancelled." not in line
+                    and '"SYSTEM_MESSAGE"' not in line
+                ):
+                    continue
+                try:
+                    entry = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(entry, dict):
+                    continue
+                step_type = entry.get("type")
+                if step_type == "PLANNER_RESPONSE":
+                    pending_max_iterations = _parse_schedule_max_iterations(entry.get("tool_calls"))
+                    continue
+                content = entry.get("content")
+                if not isinstance(content, str) or not content:
+                    continue
+                if step_type == "GENERIC":
+                    start_match = _AGY_BG_TASK_START_RE.match(content)
+                    if start_match and entry.get("status") == "RUNNING":
+                        created_raw = start_match.group(1).strip()
+                        task_id = start_match.group(2).strip()
+                        step_idx = entry.get("step_index")
+                        if expected_prefix and not task_id.startswith(expected_prefix):
+                            continue
+                        if isinstance(step_idx, int) and not task_id.endswith(f"/task-{step_idx}"):
+                            continue
+                        if min_created_epoch is not None:
+                            created_epoch = _parse_iso_epoch(entry.get("created_at") or created_raw)
+                            if created_epoch is not None and created_epoch < (min_created_epoch - 5.0):
+                                continue
+                        desc_match = _AGY_BG_TASK_DESC_RE.search(content)
+                        desc = desc_match.group(1).strip() if desc_match else ""
+                        if desc.startswith("Cron:"):
+                            kind = "cron"
+                        elif desc.startswith("Timer:"):
+                            kind = "timer"
+                        else:
+                            kind = "other"
+                        active_tasks[task_id] = {
+                            "kind": kind,
+                            "max_iterations": pending_max_iterations if kind == "cron" else None,
+                        }
+                        if kind == "cron":
+                            pending_max_iterations = None
+                        continue
+                    cancel_match = _AGY_BG_TASK_CANCEL_RE.search(content)
+                    if cancel_match:
+                        active_tasks.pop(cancel_match.group(1).strip(), None)
+                        continue
+                    list_match = _AGY_BG_TASK_LIST_RE.search(content)
+                    if list_match:
+                        count = int(list_match.group(1))
+                        if count == 0:
+                            active_tasks.clear()
+                        elif list_match.group(2):
+                            try:
+                                listed = json.loads(list_match.group(2))
+                                if isinstance(listed, list):
+                                    live_ids = {
+                                        str(item.get("taskId") or "").strip()
+                                        for item in listed
+                                        if isinstance(item, dict) and item.get("taskId")
+                                    }
+                                    for stale_id in [tid for tid in active_tasks if tid not in live_ids]:
+                                        active_tasks.pop(stale_id, None)
+                            except json.JSONDecodeError:
+                                pass
+                        continue
+                elif step_type == "SYSTEM_MESSAGE":
+                    sender_match = _AGY_BG_TASK_SENDER_RE.search(content)
+                    if not sender_match:
+                        continue
+                    task_id = sender_match.group(1).strip()
+                    info = active_tasks.get(task_id)
+                    if not info:
+                        continue
+                    kind = info["kind"]
+                    if kind == "timer":
+                        active_tasks.pop(task_id, None)
+                    elif kind == "cron":
+                        max_iter = info.get("max_iterations")
+                        if max_iter is not None:
+                            iter_match = _AGY_BG_TASK_ITER_RE.search(content)
+                            if iter_match and int(iter_match.group(1)) >= max_iter:
+                                active_tasks.pop(task_id, None)
+                    elif "finished with result:" in content or "exited with" in content:
+                        active_tasks.pop(task_id, None)
+    except OSError:
+        return (False, False)
+
+    has_active_schedule = any(t["kind"] in ("cron", "timer") for t in active_tasks.values())
+    has_active_other = any(t["kind"] == "other" for t in active_tasks.values())
+    result = (has_active_schedule, has_active_other)
+    if len(_AGY_BG_TASK_CACHE) >= 32:
+        _AGY_BG_TASK_CACHE.clear()
+    _AGY_BG_TASK_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, result)
+    return result
+
+
+def is_agy_schedule_only_idle(
+    conversation_id,
+    app_data_dir,
+    transcript_path,
+    parent_pid=None,
+    parent_starttime=None,
+):
+    """Return True when only agy schedule (cron/timer) task(s) keep the session non-idle."""
+    min_created_epoch = _proc_start_epoch(parent_starttime)
+    has_schedule, has_other = inspect_agy_background_tasks(
+        transcript_path,
+        conversation_id=conversation_id,
+        min_created_epoch=min_created_epoch,
+    )
+    if not has_schedule or has_other:
+        return False
+    if has_active_agy_child_pty_task(parent_pid, parent_starttime):
+        return False
+    db_state = read_agy_db_state(conversation_id, app_data_dir)
+    if db_state is not None and db_state[2]:
+        return False
+    return True
 
 
 def is_agy_subagent_in_transcript(transcript_path):
@@ -815,7 +1035,7 @@ def _agy_transcript_ends_with_unanswered_user_input(transcript_path):
     )
 
 
-def _arm_agy_pending_idle(pane_id, conversation_id, transcript_path="", mode="swarm"):
+def _arm_agy_pending_idle(pane_id, conversation_id, transcript_path="", mode="swarm", initial_state="running"):
     if not (pane_id and conversation_id and _AGY_CONVERSATION_ID_RE.fullmatch(conversation_id)):
         return False
     try:
@@ -824,8 +1044,8 @@ def _arm_agy_pending_idle(pane_id, conversation_id, transcript_path="", mode="sw
             "conversationId": conversation_id,
             "transcriptPath": transcript_path or "",
             "token": uuid.uuid4().hex,
-            "mode": mode if mode in ("turn", "swarm") else "swarm",
-            "state": "running",
+            "mode": mode if mode in ("turn", "swarm", "heartbeat") else "swarm",
+            "state": initial_state if initial_state in ("running", "heartbeat", "completed", "interrupted") else "running",
             "armedAt": time.time(),
         })
         return True
@@ -834,7 +1054,7 @@ def _arm_agy_pending_idle(pane_id, conversation_id, transcript_path="", mode="sw
 
 
 def _update_agy_pending_idle_state(pane_id, expected_token, new_state):
-    if not (pane_id and expected_token and new_state in ("running", "completed", "interrupted")):
+    if not (pane_id and expected_token and new_state in ("running", "heartbeat", "completed", "interrupted")):
         return False
     try:
         _state_path, _lock_path, idle_path = _agy_observer_paths(pane_id)
@@ -995,9 +1215,31 @@ def run_agy_name_observer(data):
                     idle_token = token
                     idle_since = None
                 has_child_task = has_active_agy_child_pty_task(parent_pid, parent_starttime)
-                db_idle = False if has_child_task else read_agy_idle_state_in_db(conversation_id, app_data_dir)
+                db_state = read_agy_db_state(conversation_id, app_data_dir)
+                if has_child_task:
+                    db_idle = False
+                    schedule_idle = False
+                elif db_state is None:
+                    db_idle = None
+                    schedule_idle = False
+                else:
+                    p_status, p_nfi, p_child_active = db_state
+                    db_idle = (p_status == "CASCADE_RUN_STATUS_IDLE" and not p_nfi and not p_child_active)
+                    if p_status == "CASCADE_RUN_STATUS_IDLE" and not p_child_active:
+                        t_path = (
+                            str(pending_idle.get("transcriptPath") or "").strip()
+                            or _default_agy_transcript_path(conversation_id, app_data_dir)
+                        )
+                        has_sched, has_other = inspect_agy_background_tasks(
+                            t_path,
+                            conversation_id=conversation_id,
+                            min_created_epoch=_proc_start_epoch(parent_starttime),
+                        )
+                        schedule_idle = has_sched and not has_other
+                    else:
+                        schedule_idle = False
                 if idle_state == "running":
-                    if db_idle is True:
+                    if db_idle is True or schedule_idle:
                         now_mono = time.monotonic()
                         if idle_since is None:
                             idle_since = now_mono
@@ -1036,6 +1278,22 @@ def run_agy_name_observer(data):
                                         "tabId": tab_id,
                                     }
                                     next_state = "interrupted"
+                                elif schedule_idle:
+                                    _t_title, t_summary, t_message = transcript_summary(transcript_path)
+                                    reconcile_payload = {
+                                        "agent": "agy",
+                                        "title": "",
+                                        "summary": clean_text(t_summary or "agy scheduled", 500),
+                                        "body": "",
+                                        "status": "completed",
+                                        "heartbeatActive": True,
+                                        "paneId": pane_id,
+                                        "workspaceId": workspace_id,
+                                        "tabId": tab_id,
+                                    }
+                                    if t_message:
+                                        reconcile_payload["message"] = t_message
+                                    next_state = "heartbeat"
                                 else:
                                     _t_title, t_summary, t_message = transcript_summary(transcript_path)
                                     reconcile_payload = {
@@ -1044,6 +1302,7 @@ def run_agy_name_observer(data):
                                         "summary": clean_text(t_summary or "agy completed", 500),
                                         "body": "",
                                         "status": "completed",
+                                        "heartbeatActive": False,
                                         "paneId": pane_id,
                                         "workspaceId": workspace_id,
                                         "tabId": tab_id,
@@ -1065,9 +1324,85 @@ def run_agy_name_observer(data):
                                     pass
                     else:
                         idle_since = None
+                elif idle_state == "heartbeat":
+                    if db_idle is True and not schedule_idle:
+                        now_mono = time.monotonic()
+                        if idle_since is None:
+                            idle_since = now_mono
+                        if (now_mono - idle_since) >= idle_settle:
+                            fresh_idle = _read_observer_state(idle_path)
+                            if (
+                                fresh_idle is not None
+                                and fresh_idle.get("conversationId") == conversation_id
+                                and fresh_idle.get("token") == token
+                                and str(fresh_idle.get("state") or "running") == "heartbeat"
+                            ):
+                                transcript_path = (
+                                    str(fresh_idle.get("transcriptPath") or "").strip()
+                                    or _default_agy_transcript_path(conversation_id, app_data_dir)
+                                )
+                                _t_title, t_summary, t_message = transcript_summary(transcript_path)
+                                clear_payload = {
+                                    "agent": "agy",
+                                    "title": "",
+                                    "summary": clean_text(t_summary or "agy completed", 500),
+                                    "body": "",
+                                    "status": "completed",
+                                    "heartbeatActive": False,
+                                    "paneId": pane_id,
+                                    "workspaceId": workspace_id,
+                                    "tabId": tab_id,
+                                }
+                                if t_message:
+                                    clear_payload["message"] = t_message
+                                target_url = explicit_url or _wmux_url()
+                                try:
+                                    post_json(target_url, clear_payload)
+                                    _update_agy_pending_idle_state(pane_id, token, "completed")
+                                    idle_state = "completed"
+                                    idle_since = None
+                                except urllib.error.HTTPError as error:
+                                    if error.code in _AGY_OBSERVER_TERMINAL_HTTP:
+                                        _clear_agy_pending_idle(pane_id, expected_token=token)
+                                        return 0
+                                except Exception:  # noqa: BLE001
+                                    pass
+                    elif not schedule_idle and db_idle is False:
+                        idle_since = None
+                        fresh_idle = _read_observer_state(idle_path)
+                        if (
+                            fresh_idle is not None
+                            and fresh_idle.get("conversationId") == conversation_id
+                            and fresh_idle.get("token") == token
+                            and str(fresh_idle.get("state") or "running") == "heartbeat"
+                        ):
+                            resume_payload = {
+                                "agent": "agy",
+                                "title": "",
+                                "summary": "agy running",
+                                "body": "",
+                                "status": "running",
+                                "coalesce": True,
+                                "paneId": pane_id,
+                                "workspaceId": workspace_id,
+                                "tabId": tab_id,
+                            }
+                            target_url = explicit_url or _wmux_url()
+                            try:
+                                post_json(target_url, resume_payload)
+                                _update_agy_pending_idle_state(pane_id, token, "running")
+                                idle_state = "running"
+                            except urllib.error.HTTPError as error:
+                                if error.code in _AGY_OBSERVER_TERMINAL_HTTP:
+                                    _clear_agy_pending_idle(pane_id, expected_token=token)
+                                    return 0
+                            except Exception:  # noqa: BLE001
+                                pass
+                    else:
+                        idle_since = None
                 elif idle_state in ("completed", "interrupted"):
                     idle_since = None
-                    if db_idle is False:
+                    if db_idle is False and not schedule_idle:
                         fresh_idle = _read_observer_state(idle_path)
                         if (
                             fresh_idle is not None
@@ -1091,6 +1426,43 @@ def run_agy_name_observer(data):
                                 post_json(target_url, resume_payload)
                                 _update_agy_pending_idle_state(pane_id, token, "running")
                                 idle_state = "running"
+                            except urllib.error.HTTPError as error:
+                                if error.code in _AGY_OBSERVER_TERMINAL_HTTP:
+                                    _clear_agy_pending_idle(pane_id, expected_token=token)
+                                    return 0
+                            except Exception:  # noqa: BLE001
+                                pass
+                    elif idle_state == "completed" and schedule_idle:
+                        fresh_idle = _read_observer_state(idle_path)
+                        if (
+                            fresh_idle is not None
+                            and fresh_idle.get("conversationId") == conversation_id
+                            and fresh_idle.get("token") == token
+                            and str(fresh_idle.get("state") or "running") == "completed"
+                        ):
+                            transcript_path = (
+                                str(fresh_idle.get("transcriptPath") or "").strip()
+                                or _default_agy_transcript_path(conversation_id, app_data_dir)
+                            )
+                            _t_title, t_summary, t_message = transcript_summary(transcript_path)
+                            hb_payload = {
+                                "agent": "agy",
+                                "title": "",
+                                "summary": clean_text(t_summary or "agy scheduled", 500),
+                                "body": "",
+                                "status": "completed",
+                                "heartbeatActive": True,
+                                "paneId": pane_id,
+                                "workspaceId": workspace_id,
+                                "tabId": tab_id,
+                            }
+                            if t_message:
+                                hb_payload["message"] = t_message
+                            target_url = explicit_url or _wmux_url()
+                            try:
+                                post_json(target_url, hb_payload)
+                                _update_agy_pending_idle_state(pane_id, token, "heartbeat")
+                                idle_state = "heartbeat"
                             except urllib.error.HTTPError as error:
                                 if error.code in _AGY_OBSERVER_TERMINAL_HTTP:
                                     _clear_agy_pending_idle(pane_id, expected_token=token)
@@ -1457,8 +1829,32 @@ def main():
                     ls_address,
                 )
         if hook_event == "SessionStart":
-            _clear_agy_pending_idle(args.pane)
-            return finish(0)
+            resolved_transcript = agy_transcript_path or _default_agy_transcript_path(conversation_id, app_data_dir)
+            db_state = read_agy_db_state(conversation_id, app_data_dir) if conversation_id else None
+            parent_pid, parent_starttime = find_agy_parent_process()
+            if (
+                db_state is not None
+                and db_state[0] == "CASCADE_RUN_STATUS_IDLE"
+                and db_state[1]
+                and not db_state[2]
+                and is_agy_schedule_only_idle(
+                    conversation_id,
+                    app_data_dir,
+                    resolved_transcript,
+                    parent_pid=parent_pid,
+                    parent_starttime=parent_starttime,
+                )
+            ):
+                _arm_agy_pending_idle(
+                    args.pane,
+                    conversation_id,
+                    resolved_transcript,
+                    mode="heartbeat",
+                    initial_state="heartbeat",
+                )
+            else:
+                _clear_agy_pending_idle(args.pane)
+                return finish(0)
     transcript = (
         args.transcript
         or hook_input.get("transcript_path")
@@ -1563,7 +1959,11 @@ def main():
     agy_coalesce = False
     agy_attention_reason = ""
     if args.agy_hook:
-        if hook_event == "PreInvocation":
+        if hook_event == "SessionStart":
+            status = "completed"
+            heartbeat_active = True
+            summary = summary or "agy scheduled"
+        elif hook_event == "PreInvocation":
             status = "running"
             summary = "agy running"
             message = ""
@@ -1621,22 +2021,46 @@ def main():
                 status = "interrupted"
                 summary = "agy interrupted"
             elif hook_input.get("fullyIdle") is False:
-                # Parent yielded while background tasks or subagents/swarm workers are still active.
-                # Keep the pane in running state and arm observer idle reconciliation so when workers
-                # park without re-invoking the parent, completion is emitted once fully idle.
-                _arm_agy_pending_idle(
-                    args.pane,
+                resolved_transcript = agy_transcript_path or _default_agy_transcript_path(conversation_id, app_data_dir)
+                parent_pid, parent_starttime = find_agy_parent_process()
+                if is_agy_schedule_only_idle(
                     conversation_id,
-                    agy_transcript_path or _default_agy_transcript_path(conversation_id, app_data_dir),
-                    mode="swarm",
-                )
-                status = "running"
-                summary = "agy running"
-                message = ""
-                agy_coalesce = True
+                    app_data_dir,
+                    resolved_transcript,
+                    parent_pid=parent_pid,
+                    parent_starttime=parent_starttime,
+                ):
+                    # Turn finished and only scheduled cron/timer task(s) remain active.
+                    # Emit idle+heartbeatActive so wmux shows the pulsing heartbeat rather
+                    # than the active working spinner.
+                    _arm_agy_pending_idle(
+                        args.pane,
+                        conversation_id,
+                        resolved_transcript,
+                        mode="heartbeat",
+                        initial_state="heartbeat",
+                    )
+                    status = "completed"
+                    heartbeat_active = True
+                    summary = summary or "agy scheduled"
+                else:
+                    # Parent yielded while background commands or subagents/swarm workers are active.
+                    # Keep the pane in running state and arm observer idle reconciliation so when
+                    # workers finish, completion (or heartbeat if a schedule remains) is emitted.
+                    _arm_agy_pending_idle(
+                        args.pane,
+                        conversation_id,
+                        resolved_transcript,
+                        mode="swarm",
+                    )
+                    status = "running"
+                    summary = "agy running"
+                    message = ""
+                    agy_coalesce = True
             else:
                 _clear_agy_pending_idle(args.pane)
                 status = "completed"
+                heartbeat_active = False
                 summary = summary or "agy completed"
         elif hook_event:
             _clear_agy_pending_idle(args.pane)

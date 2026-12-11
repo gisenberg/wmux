@@ -1701,3 +1701,243 @@ test("Antigravity (agy) observer keeps pane running while a child PTY task is al
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("Antigravity (agy) hook emits heartbeatActive when idle with active schedule and clears when done", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wmux-agy-heartbeat-"));
+  const appDataDir = path.join(dir, "agy-data");
+  const observerDir = path.join(dir, "observer");
+  fs.mkdirSync(appDataDir, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(observerDir, { recursive: true, mode: 0o700 });
+
+  const convId = "conv-sched-0001";
+  const logsDir = path.join(appDataDir, "brain", convId, ".system_generated", "logs");
+  fs.mkdirSync(logsDir, { recursive: true });
+  const transcriptPath = path.join(logsDir, "transcript.jsonl");
+  const dbPath = path.join(appDataDir, "conversation_summaries.db");
+
+  const execSql = (sql: string) => {
+    execFileSync("python3", ["-c", "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.executescript(sys.argv[2]); c.commit(); c.close()", dbPath, sql], {
+      encoding: "utf8",
+    });
+  };
+
+  execSql(`
+    CREATE TABLE conversation_summaries (
+      conversation_id TEXT PRIMARY KEY,
+      title TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT '',
+      parent_conversation_id TEXT NOT NULL DEFAULT '',
+      not_fully_idle INTEGER NOT NULL DEFAULT 0,
+      killed INTEGER NOT NULL DEFAULT 0
+    );
+    INSERT INTO conversation_summaries VALUES ('${convId}', 'PR Watch', 'CASCADE_RUN_STATUS_IDLE', '', 1, 0);
+  `);
+
+  const writeTranscriptLines = (lines: unknown[]) => {
+    fs.writeFileSync(transcriptPath, `${lines.map((entry) => JSON.stringify(entry)).join("\n")}\n`);
+  };
+
+  // 1) Schedule cron active alongside a still-running background command -> stays running
+  const baseSteps: unknown[] = [
+    {
+      step_index: 10,
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      tool_calls: [{ name: "schedule", args: { CronExpression: '"*/30 * * * *"', MaxIterations: "4" } }],
+    },
+    {
+      step_index: 11,
+      type: "GENERIC",
+      status: "RUNNING",
+      created_at: "2026-12-11T16:43:10Z",
+      content: `Created At: 2026-12-11T16:43:10Z\nTool is running as a background task with task id: ${convId}/task-11\nTask Description: Cron: */30 * * * *, Prompt: Watch PRs`,
+    },
+    {
+      step_index: 12,
+      type: "GENERIC",
+      status: "RUNNING",
+      created_at: "2026-12-11T16:43:11Z",
+      content: `Created At: 2026-12-11T16:43:11Z\nTool is running as a background task with task id: ${convId}/task-12\nTask Description: gh pr view 152`,
+    },
+    {
+      step_index: 13,
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      content: "Scheduled recurring PR monitor.",
+    },
+  ];
+  writeTranscriptLines(baseSteps);
+
+  const captured: Array<Record<string, unknown>> = [];
+  const server = http.createServer((request, response) => {
+    const chunks: Buffer[] = [];
+    request.on("data", (chunk) => chunks.push(chunk));
+    request.on("end", () => {
+      if (request.url === "/api/agent-events") {
+        captured.push(JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>);
+      }
+      response.writeHead(201, { "content-type": "application/json" }).end("{}");
+    });
+  });
+
+  try {
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    assert.ok(address && typeof address === "object");
+
+    const baseEnv = agentEventEnv(dir, {
+      WMUX_WORKSPACE_ID: "ws-agy-hb",
+      WMUX_TAB_ID: "tab-agy-hb",
+      WMUX_PANE_ID: "pane-agy-hb",
+      WMUX_AGY_OBSERVER_RUNTIME_DIR: observerDir,
+      WMUX_AGY_OBSERVER_FAST_INTERVAL_MS: "40",
+      WMUX_AGY_OBSERVER_INTERVAL_MS: "80",
+      WMUX_AGY_IDLE_SETTLE_MS: "100",
+      WMUX_AGY_OBSERVER_LIFETIME_MS: "6000",
+      ANTIGRAVITY_APP_DATA_DIR: appDataDir,
+    });
+
+    // While task-12 (non-schedule background command) is still active, Stop(fullyIdle=false) keeps running.
+    await runAgentEvent(
+      ["--url", `http://127.0.0.1:${address.port}`, "--agent", "agy", "--agy-hook"],
+      {
+        ...baseEnv,
+        HOOK_INPUT: JSON.stringify({
+          hookEventName: "Stop",
+          terminationReason: "NO_TOOL_CALL",
+          fullyIdle: false,
+          conversationId: convId,
+          transcriptPath,
+        }),
+      },
+    );
+    assert.equal(captured.length, 1);
+    assert.equal(captured[0]!.status, "running");
+
+    // Once task-12 finishes, only the Cron schedule remains -> observer transitions to completed + heartbeatActive=true.
+    writeTranscriptLines([
+      ...baseSteps,
+      {
+        step_index: 14,
+        type: "SYSTEM_MESSAGE",
+        status: "DONE",
+        content: `[Message] timestamp=2026-12-11T16:43:20Z sender=${convId}/task-12 content=Task id "${convId}/task-12" finished with result: ok`,
+      },
+    ]);
+    const hbDeadline = Date.now() + 3_000;
+    while (captured.length < 2 && Date.now() < hbDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    }
+    assert.equal(captured.length, 2, "observer should transition to heartbeat when only schedule remains");
+    assert.equal(captured[1]!.status, "completed");
+    assert.equal(captured[1]!.heartbeatActive, true);
+
+    // Direct Stop(fullyIdle=false) when only schedule is active emits completed + heartbeatActive=true immediately.
+    await runAgentEvent(
+      ["--url", `http://127.0.0.1:${address.port}`, "--agent", "agy", "--agy-hook"],
+      {
+        ...baseEnv,
+        HOOK_INPUT: JSON.stringify({
+          hookEventName: "Stop",
+          terminationReason: "NO_TOOL_CALL",
+          fullyIdle: false,
+          conversationId: convId,
+          transcriptPath,
+        }),
+      },
+    );
+    assert.equal(captured.length, 3);
+    assert.equal(captured[2]!.status, "completed");
+    assert.equal(captured[2]!.heartbeatActive, true);
+
+    // A concurrent agy startup stomping not_fully_idle=0 in conversation_summaries.db while the cron
+    // is still active in transcript.jsonl must NOT falsely clear heartbeatActive.
+    execSql(`UPDATE conversation_summaries SET not_fully_idle = 0 WHERE conversation_id = '${convId}';`);
+    await new Promise((resolve) => setTimeout(resolve, 320));
+    assert.equal(captured.length, 3, "observer must keep heartbeatActive while schedule remains active in transcript");
+
+    // Once the schedule is cancelled in transcript.jsonl and DB is idle, observer clears heartbeatActive to false.
+    writeTranscriptLines([
+      ...baseSteps,
+      {
+        step_index: 14,
+        type: "SYSTEM_MESSAGE",
+        status: "DONE",
+        content: `[Message] timestamp=2026-12-11T16:43:20Z sender=${convId}/task-12 content=Task id "${convId}/task-12" finished with result: ok`,
+      },
+      {
+        step_index: 15,
+        type: "GENERIC",
+        status: "DONE",
+        content: `Task "${convId}/task-11" cancelled.`,
+      },
+    ]);
+    const clearDeadline = Date.now() + 3_000;
+    while (captured.length < 4 && Date.now() < clearDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    }
+    assert.equal(captured.length, 4, "observer should clear heartbeat when schedule ends");
+    assert.equal(captured[3]!.status, "completed");
+    assert.equal(captured[3]!.heartbeatActive, false);
+
+    // Timer schedule also triggers heartbeatActive=true on Stop(fullyIdle=false), cleared on Stop(fullyIdle=true).
+    const timerConvId = "conv-timer-0002";
+    const timerTranscript = path.join(dir, "timer-transcript.jsonl");
+    fs.writeFileSync(
+      timerTranscript,
+      `${[
+        {
+          step_index: 5,
+          type: "GENERIC",
+          status: "RUNNING",
+          created_at: "2026-12-11T17:00:00Z",
+          content: `Created At: 2026-12-11T17:00:00Z\nTool is running as a background task with task id: ${timerConvId}/task-5\nTask Description: Timer: 5m, Prompt: Check build`,
+        },
+        {
+          step_index: 6,
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          content: "Waiting for 5-minute timer.",
+        },
+      ].map((entry) => JSON.stringify(entry)).join("\n")}\n`,
+    );
+    const noObsEnv = { ...baseEnv, WMUX_AGY_OBSERVER_DISABLE: "1" };
+    await runAgentEvent(
+      ["--url", `http://127.0.0.1:${address.port}`, "--agent", "agy", "--agy-hook"],
+      {
+        ...noObsEnv,
+        HOOK_INPUT: JSON.stringify({
+          hookEventName: "Stop",
+          terminationReason: "NO_TOOL_CALL",
+          fullyIdle: false,
+          conversationId: timerConvId,
+          transcriptPath: timerTranscript,
+        }),
+      },
+    );
+    assert.equal(captured[4]!.status, "completed");
+    assert.equal(captured[4]!.heartbeatActive, true);
+
+    await runAgentEvent(
+      ["--url", `http://127.0.0.1:${address.port}`, "--agent", "agy", "--agy-hook"],
+      {
+        ...noObsEnv,
+        HOOK_INPUT: JSON.stringify({
+          hookEventName: "Stop",
+          terminationReason: "NO_TOOL_CALL",
+          fullyIdle: true,
+          conversationId: timerConvId,
+          transcriptPath: timerTranscript,
+        }),
+      },
+    );
+    assert.equal(captured[5]!.status, "completed");
+    assert.equal(captured[5]!.heartbeatActive, false);
+  } finally {
+    for (const file of fs.readdirSync(observerDir)) {
+      if (file.endsWith(".json") || file.endsWith(".idle")) fs.rmSync(path.join(observerDir, file), { force: true });
+    }
+    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
