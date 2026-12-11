@@ -275,6 +275,68 @@ test("terminal prediction echo verification rejects hidden and unchanged input",
   ), false);
 });
 
+test("terminal prediction echo probe can arm on backspace when erasing a visible cell", () => {
+  // Refuses blank/space left cell or column 0
+  assert.equal(
+    createTerminalPredictionEchoProbe(
+      predictedTerminalInput(1, "\x7f")!,
+      { x: 0, y: 2, visible: true },
+      10,
+      5,
+      "alternate",
+      "a".codePointAt(0),
+    ),
+    null,
+  );
+  assert.equal(
+    createTerminalPredictionEchoProbe(
+      predictedTerminalInput(1, "\x7f")!,
+      { x: 4, y: 2, visible: true },
+      10,
+      5,
+      "alternate",
+      32,
+    ),
+    null,
+  );
+
+  const probe = createTerminalPredictionEchoProbe(
+    predictedTerminalInput(10, "\x7f")!,
+    { x: 5, y: 2, visible: true },
+    10,
+    5,
+    "alternate",
+    "x".codePointAt(0),
+  );
+  assert.ok(probe);
+  // Still 'x' -> does not match yet
+  assert.equal(
+    terminalPredictionEchoProbeMatches(
+      probe,
+      10,
+      { x: 4, y: 2, visible: true },
+      10,
+      5,
+      "alternate",
+      () => "x".codePointAt(0),
+    ),
+    false,
+  );
+  // Erased to space/empty and cursor moved left -> arms prediction
+  assert.equal(
+    terminalPredictionEchoProbeMatches(
+      probe,
+      10,
+      { x: 4, y: 2, visible: true },
+      10,
+      5,
+      "alternate",
+      () => 32,
+    ),
+    true,
+  );
+});
+
 test("terminal prediction lays out inserts and erases without mutating terminal state", () => {
   const predictions = [
     predictedTerminalInput(1, "a")!,

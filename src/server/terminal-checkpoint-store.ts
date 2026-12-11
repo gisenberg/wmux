@@ -6,7 +6,7 @@ import type { SessionBackend } from "./backends/backend.js";
 import type { AttachReplay } from "./terminal-checkpoint.js";
 
 export const CURRENT_TERMINAL_CHECKPOINT_SCHEMA_VERSION = 1;
-const CHECKPOINT_WRITE_DEBOUNCE_MS = 200;
+const CHECKPOINT_WRITE_DEBOUNCE_MS = 1_500;
 const CHECKPOINT_MAX_DELAY_MS = 5_000;
 const MAX_CHECKPOINT_BYTES = 4 * 1024 * 1024;
 const MAX_CHECKPOINT_FILE_BYTES = MAX_CHECKPOINT_BYTES + 4 * 1024;
@@ -54,6 +54,9 @@ interface PendingCheckpoint {
 
 export class TerminalCheckpointStore {
   private readonly pending = new Map<string, PendingCheckpoint>();
+  private readonly lastSavedData = new Map<string, string>();
+  private readonly writeGeneration = new Map<string, number>();
+  private readonly asyncChains = new Map<string, Promise<void>>();
 
   constructor(
     private readonly directory: string,
@@ -74,13 +77,7 @@ export class TerminalCheckpointStore {
     );
     const timer = setTimeout(
       () => {
-        try {
-          this.flushPane(paneId);
-        } catch (error) {
-          console.warn(
-            `wmux: failed to persist terminal checkpoint for ${paneId}: ${formatError(error)}`,
-          );
-        }
+        this.flushPaneAsync(paneId);
       },
       delayMs,
     );
@@ -119,6 +116,8 @@ export class TerminalCheckpointStore {
     const pending = this.pending.get(paneId);
     if (pending) clearTimeout(pending.timer);
     this.pending.delete(paneId);
+    this.lastSavedData.delete(paneId);
+    this.bumpGeneration(paneId);
     fs.rmSync(this.checkpointPath(paneId), { force: true });
     fs.rmSync(this.backupPath(paneId), { force: true });
   }
@@ -136,6 +135,7 @@ export class TerminalCheckpointStore {
     ) {
       return;
     }
+    this.bumpGeneration(paneId);
     this.writeEnvelope({
       schemaVersion: CURRENT_TERMINAL_CHECKPOINT_SCHEMA_VERSION,
       paneId,
@@ -143,6 +143,7 @@ export class TerminalCheckpointStore {
       capturedAt: new Date().toISOString(),
       replay,
     });
+    this.lastSavedData.set(paneId, replay.data);
   }
 
   prune(retainedPaneIds: ReadonlySet<string>): void {
@@ -189,6 +190,109 @@ export class TerminalCheckpointStore {
     clearTimeout(pending.timer);
     this.pending.delete(paneId);
     this.save(paneId, pending.backendId, pending.capture());
+  }
+
+  private flushPaneAsync(paneId: string): void {
+    const pending = this.pending.get(paneId);
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    this.pending.delete(paneId);
+
+    let replay: AttachReplay | undefined;
+    try {
+      replay = pending.capture();
+    } catch (error) {
+      console.warn(
+        `wmux: failed to capture terminal checkpoint for ${paneId}: ${formatError(error)}`,
+      );
+      return;
+    }
+    if (
+      !replay
+      || replay.kind !== "checkpoint"
+      || !replay.data
+      || Buffer.byteLength(replay.data) > MAX_CHECKPOINT_BYTES
+    ) {
+      return;
+    }
+    if (this.lastSavedData.get(paneId) === replay.data) {
+      return;
+    }
+
+    const generation = this.bumpGeneration(paneId);
+    const envelope: TerminalCheckpointEnvelope = {
+      schemaVersion: CURRENT_TERMINAL_CHECKPOINT_SCHEMA_VERSION,
+      paneId,
+      backendId: pending.backendId,
+      capturedAt: new Date().toISOString(),
+      replay,
+    };
+
+    const previous = this.asyncChains.get(paneId) ?? Promise.resolve();
+    const next = previous
+      .then(async () => {
+        if (this.writeGeneration.get(paneId) !== generation) return;
+        await this.writeEnvelopeAsync(envelope, generation);
+        if (this.writeGeneration.get(paneId) === generation) {
+          this.lastSavedData.set(paneId, replay.data);
+        }
+      })
+      .catch((error) => {
+        console.warn(
+          `wmux: failed to persist terminal checkpoint for ${paneId}: ${formatError(error)}`,
+        );
+      })
+      .finally(() => {
+        if (this.asyncChains.get(paneId) === next) {
+          this.asyncChains.delete(paneId);
+        }
+      });
+    this.asyncChains.set(paneId, next);
+  }
+
+  private bumpGeneration(paneId: string): number {
+    const next = (this.writeGeneration.get(paneId) ?? 0) + 1;
+    this.writeGeneration.set(paneId, next);
+    return next;
+  }
+
+  private async writeEnvelopeAsync(
+    checkpoint: TerminalCheckpointEnvelope,
+    generation: number,
+  ): Promise<void> {
+    await fs.promises.mkdir(this.directory, { recursive: true, mode: 0o700 });
+    await fs.promises.chmod(this.directory, 0o700);
+    if (this.writeGeneration.get(checkpoint.paneId) !== generation) return;
+    const checkpointPath = this.checkpointPath(checkpoint.paneId);
+    const temporaryPath = `${checkpointPath}.tmp.${generation}`;
+    try {
+      const handle = await fs.promises.open(temporaryPath, "w", 0o600);
+      try {
+        await handle.writeFile(JSON.stringify(checkpoint));
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+      await fs.promises.chmod(temporaryPath, 0o600);
+      if (this.writeGeneration.get(checkpoint.paneId) !== generation) {
+        await fs.promises.rm(temporaryPath, { force: true });
+        return;
+      }
+      try {
+        await fs.promises.copyFile(checkpointPath, this.backupPath(checkpoint.paneId));
+        await fs.promises.chmod(this.backupPath(checkpoint.paneId), 0o600);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+      if (this.writeGeneration.get(checkpoint.paneId) !== generation) {
+        await fs.promises.rm(temporaryPath, { force: true });
+        return;
+      }
+      await fs.promises.rename(temporaryPath, checkpointPath);
+    } catch (error) {
+      await fs.promises.rm(temporaryPath, { force: true }).catch(() => undefined);
+      throw error;
+    }
   }
 
   private readEnvelope(

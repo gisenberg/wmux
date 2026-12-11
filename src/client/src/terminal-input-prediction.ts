@@ -218,20 +218,36 @@ export const createTerminalPredictionEchoProbe = (
   previousCodepoint: number | undefined,
 ): TerminalPredictionEchoProbe | null => {
   if (
-    prediction.kind !== "insert"
-    || !cursor.visible
+    !cursor.visible
     || previousCodepoint === undefined
-    || cursor.x < 0
-    || cursor.x >= cols - 1
     || cursor.y < 0
     || cursor.y >= rows
   ) return null;
-  return {
-    screen,
-    origin: { x: cursor.x, y: cursor.y, visible: true },
-    previousCodepoint,
-    inputs: [prediction],
-  };
+  if (prediction.kind === "insert") {
+    if (cursor.x < 0 || cursor.x >= cols - 1) return null;
+    return {
+      screen,
+      origin: { x: cursor.x, y: cursor.y, visible: true },
+      previousCodepoint,
+      inputs: [prediction],
+    };
+  }
+  // Backspace can arm prediction only when a visible non-space character sits
+  // immediately left of the cursor so echo verification stays fail-closed.
+  if (
+    prediction.kind === "backspace"
+    && cursor.x > 0
+    && cursor.x < cols
+    && previousCodepoint > 32
+  ) {
+    return {
+      screen,
+      origin: { x: cursor.x, y: cursor.y, visible: true },
+      previousCodepoint,
+      inputs: [prediction],
+    };
+  }
+  return null;
 };
 
 export const extendTerminalPredictionEchoProbe = (
@@ -275,6 +291,22 @@ export const settleTerminalPredictionEchoProbe = (
   if (!settlement?.confirmed) return null;
   const layout = layoutPredictedTerminalInput(probe.origin, cols, rows, probe.inputs.slice(0, settlement.confirmed));
   if (!layout) return null;
+
+  const firstInput = probe.inputs[0];
+  if (!firstInput) return null;
+  if (firstInput.kind === "backspace") {
+    const erasedCol = probe.origin.x - 1;
+    const erasedCell = layout.cells.find((cell) => cell.col === erasedCol && cell.row === probe.origin.y);
+    if (!erasedCell) return null;
+    const nowCodepoint = readCodepoint(erasedCol, probe.origin.y);
+    if (erasedCell.text) {
+      const expected = erasedCell.text.codePointAt(0);
+      if (expected === undefined || nowCodepoint !== expected || probe.previousCodepoint === expected) return null;
+    } else if (nowCodepoint !== 0 && nowCodepoint !== 32) {
+      return null;
+    }
+    return settlement;
+  }
 
   const originCell = layout.cells.find((cell) => cell.col === probe.origin.x && cell.row === probe.origin.y);
   if (!originCell?.text) return null;

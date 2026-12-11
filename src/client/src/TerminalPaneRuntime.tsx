@@ -65,6 +65,10 @@ import { useColorScheme } from "./color-scheme-context";
 import { PaneSocketController } from "./pane-socket";
 import { compileKeybindings, eventMatchesAction, type CompiledKeybindingMap } from "../../shared/keybindings";
 import {
+  installFastTerminalAcceleration,
+  type FastTerminalController,
+} from "./terminal-fast-renderer";
+import {
   type CellMetrics,
   type SynchronizedOutputState,
   type TerminalFitter,
@@ -90,6 +94,7 @@ import {
   pushSynchronizedOutput,
   pushAlternateScreenState,
   terminalOutputDelay,
+  createInteractiveOutputCoalescer,
   stripWmuxControlSequences,
   terminalSelectionManager,
   finishStaleTerminalScrollbarDrag,
@@ -397,7 +402,8 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
     let contextCopyBridgeTimer: number | undefined;
     let selectionRestoreTimer: number | undefined;
     let removeContextCopyBridgeDismissListeners: (() => void) | undefined;
-    let terminalOutputTimer: number | undefined;
+    let fastTerminal: FastTerminalController | undefined;
+    let outputCoalescer: ReturnType<typeof createInteractiveOutputCoalescer> | undefined;
     let predictionExpiryTimer: number | undefined;
     let predictionProbeTimer: number | undefined;
     let predictionProbeVerificationFrame: number | undefined;
@@ -411,7 +417,6 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
     let windowScaleListener: (() => void) | undefined;
     let viewportFitFrame: number | undefined;
     let viewportFitTimer: number | undefined;
-    let queuedTerminalOutput = "";
     const alternateScreenState = createAlternateScreenState();
     let lastTerminalOutputAt = 0;
     let lastInteractiveInputAt = Number.NEGATIVE_INFINITY;
@@ -517,7 +522,9 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
       term.wasmTerm?.isAlternateScreen() ? "alternate" : "normal";
 
     const terminalCodepoint = (term: Terminal, col: number, row: number): number | undefined =>
-      term.wasmTerm?.getLine(row)?.[col]?.codepoint;
+      fastTerminal
+        ? fastTerminal.getCellCodepoint(col, row)
+        : term.wasmTerm?.getLine(row)?.[col]?.codepoint;
 
     const schedulePredictionProbeExpiry = () => {
       if (predictionProbeTimer !== undefined) window.clearTimeout(predictionProbeTimer);
@@ -542,13 +549,14 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
       clearPredictionProbe();
       const cursor = term.wasmTerm?.getCursor();
       if (!cursor) return;
+      const probeCol = prediction.kind === "backspace" ? cursor.x - 1 : cursor.x;
       predictionProbe = createTerminalPredictionEchoProbe(
         prediction,
         cursor,
         cols,
         rows,
         screen,
-        terminalCodepoint(term, cursor.x, cursor.y),
+        terminalCodepoint(term, probeCol, cursor.y),
       ) ?? undefined;
       if (predictionProbe) schedulePredictionProbeExpiry();
     };
@@ -645,7 +653,7 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
       }
 
       const cols = safeCols(term.cols);
-      const viewport = term.wasmTerm?.getViewport();
+      const viewport = fastTerminal ? fastTerminal.getViewport() : term.wasmTerm?.getViewport();
       if (!viewport) {
         disarmPrediction();
         return;
@@ -800,9 +808,14 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
       contextCopyBridgeTimer = window.setTimeout(clearContextCopyBridge, CONTEXT_COPY_BRIDGE_TIMEOUT_MS);
     };
 
-    const writeTerminalTextNow = (term: Terminal, text: string) => {
+    const writeTerminalTextNow = (term: Terminal, text: string, renderInCurrentFrame = false) => {
       if (!text) return;
       terminalLatency.recordWrite(pane.id, performance.now());
+      // When already executing inside a requestAnimationFrame flush, paint in
+      // this exact frame instead of scheduling a second rAF (+16.7ms hop).
+      if (renderInCurrentFrame && activeRef.current && !replayingTerminalOutput) {
+        (term as unknown as { awaitingEcho?: boolean }).awaitingEcho = true;
+      }
       writeTerminalOutput(
         term,
         outputCarryRef,
@@ -815,22 +828,32 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
       settlePredictions(term);
     };
 
-    const flushQueuedTerminalText = (term: Terminal) => {
-      if (terminalOutputTimer !== undefined) {
-        window.clearTimeout(terminalOutputTimer);
-        terminalOutputTimer = undefined;
+    const ensureOutputCoalescer = (term: Terminal) => {
+      if (!outputCoalescer) {
+        outputCoalescer = createInteractiveOutputCoalescer({
+          flush: (text, fromFrame) => writeTerminalTextNow(term, text, fromFrame),
+          setTimer: (callback, delayMs) => window.setTimeout(callback, delayMs),
+          clearTimer: (timer) => window.clearTimeout(timer),
+          requestFrame: (callback) => window.requestAnimationFrame(callback),
+          cancelFrame: (frame) => window.cancelAnimationFrame(frame),
+        });
       }
-      const text = queuedTerminalOutput;
-      queuedTerminalOutput = "";
-      if (text) writeTerminalTextNow(term, text);
+      return outputCoalescer;
+    };
+
+    const flushQueuedTerminalText = (term: Terminal) => {
+      if (outputCoalescer) {
+        outputCoalescer.flushNow();
+        return;
+      }
+      void term;
     };
 
     const queueTerminalText = (term: Terminal, text: string) => {
       if (!text) return;
-      queuedTerminalOutput += text;
-      if (terminalOutputTimer !== undefined) return;
       // Let the first full-screen frame after an idle prompt appear promptly;
-      // sustained redraw remains capped at the configured cadence.
+      // sustained redraw remains capped at the configured cadence, and rapid
+      // interactive bursts coalesce to at most one paint per animation frame.
       const now = Date.now();
       const delay = terminalOutputDelay(
         alternateScreenState.active,
@@ -840,11 +863,7 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
         lastInteractiveInputAt,
       );
       lastTerminalOutputAt = now;
-      if (delay === 0) {
-        flushQueuedTerminalText(term);
-        return;
-      }
-      terminalOutputTimer = window.setTimeout(() => flushQueuedTerminalText(term), delay);
+      ensureOutputCoalescer(term).push(text, delay);
     };
 
     const flushSynchronizedOutput = (term: Terminal) => {
@@ -991,11 +1010,7 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
     const resetPendingOutput = () => {
       cancelPendingReveal();
       outputGeneration += 1;
-      if (terminalOutputTimer !== undefined) {
-        window.clearTimeout(terminalOutputTimer);
-        terminalOutputTimer = undefined;
-      }
-      queuedTerminalOutput = "";
+      outputCoalescer?.reset();
       resetAlternateScreenState(alternateScreenState);
       lastTerminalOutputAt = 0;
       lastInteractiveInputAt = Number.NEGATIVE_INFINITY;
@@ -1455,6 +1470,7 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
       );
       rendererDevicePixelRatio = terminalRendererDevicePixelRatio(window.devicePixelRatio);
       term.setDevicePixelRatio(rendererDevicePixelRatio);
+      fastTerminal = installFastTerminalAcceleration(term);
       if (predictionCanvasRef.current) {
         predictionRenderer = new TerminalPredictionRenderer(predictionCanvasRef.current);
       }
@@ -1505,6 +1521,7 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
           // and redraw synchronously without changing the CSS family stack.
           term.options.fontFamily = `${family} `;
           term.options.fontFamily = family;
+          fastTerminal?.invalidateAtlas();
           fitAddon?.fit();
           refreshMetrics(term);
         };
@@ -2024,7 +2041,7 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
       if (replayDrainTimer !== undefined) window.clearTimeout(replayDrainTimer);
       renderDisposable?.dispose();
       bufferDisposable?.dispose();
-      if (terminalOutputTimer !== undefined) window.clearTimeout(terminalOutputTimer);
+      outputCoalescer?.reset();
       if (predictionExpiryTimer !== undefined) window.clearTimeout(predictionExpiryTimer);
       if (predictionProbeTimer !== undefined) window.clearTimeout(predictionProbeTimer);
       clearPredictionLayer();
@@ -2071,6 +2088,7 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
       resetSynchronizedOutput(synchronizedOutputRef.current);
       terminalLatency.abandonPane(pane.id, performance.now());
       fitAddon?.dispose();
+      fastTerminal?.dispose();
       terminalRef.current?.dispose();
       socketRef.current = null;
       terminalInputRef.current = () => undefined;

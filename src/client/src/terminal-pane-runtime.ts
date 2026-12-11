@@ -230,6 +230,101 @@ export const terminalOutputDelay = (
   return now - lastOutputAt > 180 ? 0 : Math.round(1000 / tuiFrameRate);
 };
 
+export interface InteractiveOutputCoalescerOptions {
+  flush: (text: string, fromFrame: boolean) => void;
+  setTimer: (callback: () => void, delayMs: number) => number;
+  clearTimer: (timer: number) => void;
+  requestFrame: (callback: () => void) => number;
+  cancelFrame: (frame: number) => void;
+}
+
+export interface InteractiveOutputCoalescer {
+  push: (text: string, delayMs: number) => void;
+  flushNow: () => void;
+  reset: () => void;
+}
+
+/**
+ * Leading-edge + animation-frame coalescer for terminal output.
+ *
+ * When delayMs === 0 (interactive typing/backspacing):
+ *  - The first chunk after an idle frame flushes immediately (0 ms latency) and
+ *    arms a 1-frame rAF gate.
+ *  - Any further chunks arriving before that frame completes are coalesced and
+ *    written in one single batch on the next rAF (passing fromFrame=true so the
+ *    caller can paint in the same animation frame without a second rAF hop).
+ */
+export const createInteractiveOutputCoalescer = ({
+  flush,
+  setTimer,
+  clearTimer,
+  requestFrame,
+  cancelFrame,
+}: InteractiveOutputCoalescerOptions): InteractiveOutputCoalescer => {
+  let queued = "";
+  let timer: number | undefined;
+  let frame: number | undefined;
+
+  const cancelScheduled = () => {
+    if (timer !== undefined) {
+      clearTimer(timer);
+      timer = undefined;
+    }
+    if (frame !== undefined) {
+      cancelFrame(frame);
+      frame = undefined;
+    }
+  };
+
+  const drainQueued = (fromFrame: boolean) => {
+    const text = queued;
+    queued = "";
+    if (text) flush(text, fromFrame);
+  };
+
+  const onFrame = () => {
+    frame = undefined;
+    if (!queued) return;
+    drainQueued(true);
+    // Keep coalescing at 1 flush per animation frame while bursts continue.
+    frame = requestFrame(onFrame);
+  };
+
+  const onTimer = () => {
+    timer = undefined;
+    drainQueued(false);
+  };
+
+  return {
+    push: (text, delayMs) => {
+      if (!text) return;
+      queued += text;
+      if (delayMs === 0) {
+        if (timer !== undefined) {
+          clearTimer(timer);
+          timer = undefined;
+        }
+        if (frame === undefined) {
+          drainQueued(false);
+          frame = requestFrame(onFrame);
+        }
+        return;
+      }
+      if (timer === undefined && frame === undefined) {
+        timer = setTimer(onTimer, delayMs);
+      }
+    },
+    flushNow: () => {
+      cancelScheduled();
+      drainQueued(false);
+    },
+    reset: () => {
+      cancelScheduled();
+      queued = "";
+    },
+  };
+};
+
 export const createWheelScrollCoalescer = ({
   scrollLines,
   requestFrame,
