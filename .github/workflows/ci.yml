@@ -52,7 +52,19 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      - run: npx playwright install --with-deps chromium firefox webkit
+      # Playwright's system dependencies come from the Ubuntu archive. The
+      # runner image also preconfigures third-party apt repositories (such as
+      # packages.microsoft.com) whose outages fail `apt-get update`, so keep
+      # only the Ubuntu sources and retry transient mirror failures.
+      - name: Install Playwright browsers
+        run: |
+          sudo find /etc/apt/sources.list.d -mindepth 1 ! -name 'ubuntu.sources' -print -delete
+          for attempt in 1 2 3; do
+            npx playwright install --with-deps chromium firefox webkit && exit 0
+            echo "Playwright install attempt ${attempt} failed; retrying." >&2
+            sleep $((attempt * 15))
+          done
+          exit 1
       - run: npm run test:e2e
       - name: Preserve browser failure evidence
         if: failure()
