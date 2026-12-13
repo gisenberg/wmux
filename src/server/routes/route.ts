@@ -78,6 +78,7 @@ export interface ServerDeps {
   getStreamStatuses: () => StreamStatus[];
   connectedEventClients?: () => number;
   markStreamMutation: () => void;
+  notifyScopedCredentialsChanged?: () => void;
   resolveMachineId: (
     machines: MachineConfig[],
     requested?: string,

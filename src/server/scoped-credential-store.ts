@@ -4,13 +4,17 @@ import { hasPrivatePermissions } from "./private-permissions.js";
 import path from "node:path";
 import { z } from "zod";
 import type { AuthConfig } from "./auth.js";
+import type {
+  ScopedCredentialKind,
+  ScopedCredentialMetadata,
+} from "../shared/protocol.js";
+
+export type { ScopedCredentialKind, ScopedCredentialMetadata };
 
 export const CURRENT_SCOPED_CREDENTIAL_SCHEMA_VERSION = 1;
 export const DEFAULT_SCOPED_CREDENTIAL_TTL_MS = 30 * 24 * 60 * 60 * 1_000;
 const MIN_SCOPED_CREDENTIAL_TTL_MS = 60 * 60 * 1_000;
 const MAX_SCOPED_CREDENTIAL_TTL_MS = 365 * 24 * 60 * 60 * 1_000;
-
-export type ScopedCredentialKind = "automation" | "helper";
 
 const credentialRecordSchema = z.object({
   tokenDigest: z.string().regex(/^[a-f0-9]{64}$/),
@@ -35,13 +39,6 @@ interface ScopedCredentialRecord {
 interface ScopedCredentialEnvelope {
   schemaVersion: number;
   credentials: Partial<Record<ScopedCredentialKind, ScopedCredentialRecord>>;
-}
-
-export interface ScopedCredentialMetadata {
-  kind: ScopedCredentialKind;
-  issuedAt: number;
-  expiresAt: number;
-  rotatable: boolean;
 }
 
 export class ScopedCredentialRotationError extends Error {

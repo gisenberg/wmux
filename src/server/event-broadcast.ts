@@ -13,6 +13,7 @@ import type { AgentSessionService } from "./agent-sessions.js";
 import type { SettingsStore } from "./settings.js";
 import type { StreamRequestStore } from "./streams.js";
 import type { AgentInputRequestStore } from "./agent-input-request-store.js";
+import type { ScopedCredentialStore } from "./scoped-credential-store.js";
 import type {
   AgentActivity,
   AgentInputRequest,
@@ -61,6 +62,7 @@ interface EventBroadcastOptions {
   settings: SettingsStore;
   streamRequests: StreamRequestStore;
   agentInputRequests: AgentInputRequestStore;
+  scopedCredentials?: ScopedCredentialStore;
   currentMachines: () => MachineConfig[];
   machineStatusResolver: (
     machines: MachineConfig[],
@@ -212,6 +214,7 @@ export class EventBroadcastRuntime {
       streams: this.streamStatuses,
       agentInputRequests: this.options.agentInputRequests.snapshot()
         .filter((request) => visiblePaneIds.has(request.paneId)),
+      scopedCredentials: this.options.scopedCredentials?.list() ?? [],
     };
   };
 
@@ -325,6 +328,10 @@ export class EventBroadcastRuntime {
 
   markStreamMutation = (): void => {
     this.streamMutationRevision += 1;
+  };
+
+  notifyScopedCredentialsChanged = (): void => {
+    this.publishStateDelta();
   };
 
   refreshInBackground = (
@@ -541,6 +548,7 @@ export class EventBroadcastRuntime {
       || !sameValue(previous.keybindings, next.keybindings)
       || !sameValue(previous.settingsDefaults, next.settingsDefaults)
       || !sameValue(previous.streams, next.streams)
+      || !sameValue(previous.scopedCredentials, next.scopedCredentials)
       || previous.healthEpoch !== next.healthEpoch;
     if (unconvertedChanged) {
       this.broadcastSnapshot("domain-resync");
