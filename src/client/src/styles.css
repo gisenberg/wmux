@@ -237,7 +237,7 @@ body,
   height: var(--wmux-viewport-height, 100dvh);
   margin: 0;
   overflow: hidden;
-  overscroll-behavior-x: none;
+  overscroll-behavior: none;
   touch-action: manipulation;
   background: var(--wmux-browser-chrome);
 }
@@ -3579,6 +3579,8 @@ button.active-tool {
   min-width: 0;
   min-height: 0;
   overflow: hidden;
+  overscroll-behavior: none;
+  touch-action: none;
   background: var(--terminal-background);
 }
 
@@ -3588,11 +3590,14 @@ button.active-tool {
   min-width: 0;
   min-height: 0;
   padding: 0;
+  overscroll-behavior: none;
+  touch-action: none;
   background: var(--terminal-background);
 }
 
 .terminal-host canvas {
   display: block;
+  touch-action: none;
 }
 
 .terminal-host textarea {

@@ -693,13 +693,43 @@ test("mobile chrome keeps navigation, chat, and terminal reachable", async ({ pa
     (document.activeElement as HTMLElement | null)?.blur();
     dispatch("pointerdown", 42, rect.top + 80);
     dispatch("pointerup", 42, rect.top + 80);
+    const canvas = shell.querySelector(".terminal-host canvas") as HTMLElement | null;
+    let touchMovePrevented = true;
+    if (typeof TouchEvent === "function" && typeof Touch === "function") {
+      const target = canvas ?? shell;
+      const touch = new Touch({
+        identifier: 1,
+        target,
+        clientX: rect.left + 20,
+        clientY: rect.top + 120,
+      });
+      const touchMove = new TouchEvent("touchmove", {
+        bubbles: true,
+        cancelable: true,
+        touches: [touch],
+        targetTouches: [touch],
+        changedTouches: [touch],
+      });
+      target.dispatchEvent(touchMove);
+      touchMovePrevented = touchMove.defaultPrevented;
+    }
     return {
       swipePrevented,
+      touchMovePrevented,
       tapFocusedTerminal: document.activeElement === shell.querySelector("textarea"),
       touchAction: getComputedStyle(shell).touchAction,
+      canvasTouchAction: canvas ? getComputedStyle(canvas).touchAction : "none",
+      rootOverscrollY: getComputedStyle(document.documentElement).overscrollBehaviorY,
     };
   });
-  expect(touchBehavior).toEqual({ swipePrevented: true, tapFocusedTerminal: true, touchAction: "none" });
+  expect(touchBehavior).toEqual({
+    swipePrevented: true,
+    touchMovePrevented: true,
+    tapFocusedTerminal: true,
+    touchAction: "none",
+    canvasTouchAction: "none",
+    rootOverscrollY: "none",
+  });
 
   const fullViewport = page.viewportSize();
   expect(fullViewport).toBeTruthy();
