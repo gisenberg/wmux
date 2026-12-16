@@ -127,7 +127,7 @@ export type FilePreviewPayload =
       content: string;
     }
   | {
-      kind: "image" | "pdf" | "binary";
+      kind: "image" | "pdf" | "audio" | "binary";
       path: string;
       realPath: string;
       name: string;

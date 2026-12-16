@@ -38,6 +38,24 @@ test("file preview routes require auth and serve text, markdown, images, svg, pd
   const pdfFile = path.join(directory, "doc.pdf");
   fs.writeFileSync(pdfFile, "%PDF-1.4\n%%EOF\n", "utf8");
 
+  const wavFile = path.join(directory, "click.wav");
+  const wavBytes = Buffer.from("RIFF\x24\x00\x00\x00WAVEfmt ", "binary");
+  fs.writeFileSync(wavFile, wavBytes);
+
+  const oggFile = path.join(directory, "ambience.ogg");
+  const oggBytes = Buffer.from("OggS\x00\x02\x00\x00", "binary");
+  fs.writeFileSync(oggFile, oggBytes);
+
+  const mp3File = path.join(directory, "theme.mp3");
+  const mp3Bytes = Buffer.from("ID3\x03\x00\x00\x00\x00\x00\x00", "binary");
+  fs.writeFileSync(mp3File, mp3Bytes);
+
+  const flacFile = path.join(directory, "loop.flac");
+  fs.writeFileSync(flacFile, Buffer.from("fLaC\x00\x00\x00\x22", "binary"));
+
+  const m4aFile = path.join(directory, "voice.m4a");
+  fs.writeFileSync(m4aFile, Buffer.from("\x00\x00\x00\x18ftypM4A ", "binary"));
+
   const binFile = path.join(directory, "blob.dat");
   fs.writeFileSync(binFile, Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x00, 0x02, 0x01]));
 
@@ -142,6 +160,34 @@ test("file preview routes require auth and serve text, markdown, images, svg, pd
     assert.equal(pdfRawRes.status, 200);
     assert.equal(pdfRawRes.headers.get("content-type"), "application/pdf");
     assert.match(pdfRawRes.headers.get("content-disposition") ?? "", /^inline;/);
+
+    // Audio metadata + inline raw endpoint for common audio formats.
+    for (const [audioPath, expectedMime, expectedBytes] of [
+      [wavFile, "audio/wav", wavBytes],
+      [oggFile, "audio/ogg", oggBytes],
+      [mp3File, "audio/mpeg", mp3Bytes],
+      [flacFile, "audio/flac", null],
+      [m4aFile, "audio/mp4", null],
+    ] as const) {
+      const metaRes = await fetch(`${baseUrl}/api/file-preview?path=${encodeURIComponent(audioPath)}`, {
+        headers: authHeader,
+      });
+      assert.equal(metaRes.status, 200);
+      const meta = await metaRes.json() as Record<string, unknown>;
+      assert.equal(meta.kind, "audio");
+      assert.equal(meta.mimeType, expectedMime);
+
+      const rawRes = await fetch(`${baseUrl}/api/file-preview/raw?path=${encodeURIComponent(audioPath)}`, {
+        headers: authHeader,
+      });
+      assert.equal(rawRes.status, 200);
+      assert.equal(rawRes.headers.get("content-type"), expectedMime);
+      assert.equal(rawRes.headers.get("x-content-type-options"), "nosniff");
+      assert.match(rawRes.headers.get("content-disposition") ?? "", /^inline;/);
+      if (expectedBytes) {
+        assert.deepEqual(Buffer.from(await rawRes.arrayBuffer()), expectedBytes);
+      }
+    }
 
     // Binary file sniff.
     const binRes = await fetch(`${baseUrl}/api/file-preview?path=${encodeURIComponent(binFile)}`, {

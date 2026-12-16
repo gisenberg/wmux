@@ -785,3 +785,22 @@ test("file links stay inert unless the pane runs on the wmux server's machine", 
     ["file:///etc/hosts", "file:///tmp/report.md:3", "file:///home/local/notes.md"],
   );
 });
+
+test("terminal link detection recognizes common audio file paths for the side-panel player", () => {
+  const buffer = makeBuffer([
+    { text: "Exported /tmp/sfx/click.wav ./audio/wind.ogg ~/music/theme.mp3 and sfx/win.flac", cols: 120 },
+  ], 120);
+  const links = findTerminalUrlLinks(buffer, 0, { cwd: "/home/iceparrot/game", localFiles: true });
+  assert.deepEqual(
+    links.map((m) => m.text),
+    [
+      "file:///tmp/sfx/click.wav",
+      "file:///home/iceparrot/game/audio/wind.ogg",
+      "file:///home/iceparrot/music/theme.mp3",
+      "file:///home/iceparrot/game/sfx/win.flac",
+    ],
+  );
+  for (const link of links) {
+    assert.equal(isSidePanelLinkUrl(link.text), true);
+  }
+});

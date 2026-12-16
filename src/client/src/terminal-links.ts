@@ -111,7 +111,7 @@ const URL_SCHEME_PREFIX =
 const URL_REGEX =
   /(?<![a-z0-9_+-])(?:(?:mailto:|tel:|magnet:|news:)|([a-z][a-z0-9+.-]{1,31}):\/\/)[\w\-.~:\/?#@!$&*+,;=%()]+/gi;
 const LOCAL_FILE_EXT_PATTERN =
-  "md|markdown|mdx|html|htm|txt|log|json|jsonl|yaml|yml|toml|ini|conf|cfg|csv|tsv|xml|svg|png|jpe?g|gif|webp|avif|bmp|ico|pdf|tsx?|jsx?|mjs|cjs|py|sh|bash|zsh|css|scss|rs|go|c|h|cpp|hpp|java|rb|sql|diff|patch|service|timer";
+  "md|markdown|mdx|html|htm|txt|log|json|jsonl|yaml|yml|toml|ini|conf|cfg|csv|tsv|xml|svg|png|jpe?g|gif|webp|avif|bmp|ico|pdf|wav|wave|ogg|oga|opus|mp3|flac|m4a|aac|weba|aiff?|tsx?|jsx?|mjs|cjs|py|sh|bash|zsh|css|scss|rs|go|c|h|cpp|hpp|java|rb|sql|diff|patch|service|timer";
 const LOCAL_FILE_ANCHOR_PATTERN = "(?::(\\d+)(?:-(\\d+)|:(\\d+))?|#(L?\\d+(?:-L?\\d+)?))?";
 const LOCAL_FILE_PATH_REGEX = new RegExp(
   `(?<![a-zA-Z0-9_./:~-])(\\/(?:[A-Za-z0-9._@+-]+\\/)+[A-Za-z0-9._@+-]+\\.(?:${LOCAL_FILE_EXT_PATTERN}))${LOCAL_FILE_ANCHOR_PATTERN}(?![A-Za-z0-9_./:-])`,
