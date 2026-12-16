@@ -694,25 +694,30 @@ test("mobile chrome keeps navigation, chat, and terminal reachable", async ({ pa
     dispatch("pointerdown", 42, rect.top + 80);
     dispatch("pointerup", 42, rect.top + 80);
     const canvas = shell.querySelector(".terminal-host canvas") as HTMLElement | null;
-    let touchMovePrevented = true;
-    if (typeof TouchEvent === "function" && typeof Touch === "function") {
-      const target = canvas ?? shell;
+    const target = canvas ?? shell;
+    let touchMove: Event;
+    try {
       const touch = new Touch({
         identifier: 1,
         target,
         clientX: rect.left + 20,
         clientY: rect.top + 120,
       });
-      const touchMove = new TouchEvent("touchmove", {
+      touchMove = new TouchEvent("touchmove", {
         bubbles: true,
         cancelable: true,
         touches: [touch],
         targetTouches: [touch],
         changedTouches: [touch],
       });
-      target.dispatchEvent(touchMove);
-      touchMovePrevented = touchMove.defaultPrevented;
+    } catch {
+      touchMove = new Event("touchmove", { bubbles: true, cancelable: true });
+      Object.defineProperty(touchMove, "touches", {
+        value: [{ identifier: 1, clientX: rect.left + 20, clientY: rect.top + 120 }],
+      });
     }
+    target.dispatchEvent(touchMove);
+    const touchMovePrevented = touchMove.defaultPrevented;
     return {
       swipePrevented,
       touchMovePrevented,
