@@ -247,6 +247,7 @@ export const createHttpServer = (
     settings,
     streamRequests,
     agentInputRequests,
+    scopedCredentials,
     currentMachines,
     machineStatusResolver,
     streamStatusResolver,
@@ -321,6 +322,7 @@ export const createHttpServer = (
     getStreamStatuses: events.getStreamStatuses,
     connectedEventClients: events.connectedEventClientCount,
     markStreamMutation: events.markStreamMutation,
+    notifyScopedCredentialsChanged: events.notifyScopedCredentialsChanged,
     resolveMachineId,
     cwdForSourcePane: (machines, sourcePane, targetMachineId) =>
       cwdForSourcePane(state, machines, sourcePane, targetMachineId),

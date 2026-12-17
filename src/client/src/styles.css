@@ -237,7 +237,7 @@ body,
   height: var(--wmux-viewport-height, 100dvh);
   margin: 0;
   overflow: hidden;
-  overscroll-behavior-x: none;
+  overscroll-behavior: none;
   touch-action: manipulation;
   background: var(--wmux-browser-chrome);
 }
@@ -3579,6 +3579,8 @@ button.active-tool {
   min-width: 0;
   min-height: 0;
   overflow: hidden;
+  overscroll-behavior: none;
+  touch-action: none;
   background: var(--terminal-background);
 }
 
@@ -3588,11 +3590,14 @@ button.active-tool {
   min-width: 0;
   min-height: 0;
   padding: 0;
+  overscroll-behavior: none;
+  touch-action: none;
   background: var(--terminal-background);
 }
 
 .terminal-host canvas {
   display: block;
+  touch-action: none;
 }
 
 .terminal-host textarea {
@@ -7920,6 +7925,109 @@ body.preview-panel-resizing * {
 .terminal-link-context-item:focus-visible {
   background: color-mix(in srgb, var(--gold) 18%, var(--panel-3));
   color: var(--gold-hot);
+  outline: none;
+}
+
+.scoped-credential-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 12px;
+  border-bottom: 1px solid color-mix(in srgb, var(--gold) 45%, transparent);
+  background: color-mix(in srgb, var(--gold) 14%, var(--panel));
+  color: var(--ivory);
+  font-family: var(--wmux-mono-font);
+  font-size: 12px;
+  line-height: 1.35;
+  flex-shrink: 0;
+}
+
+.scoped-credential-banner.is-critical,
+.scoped-credential-banner.is-expired {
+  border-bottom-color: color-mix(in srgb, var(--red) 55%, transparent);
+  background: color-mix(in srgb, var(--red) 18%, var(--panel));
+}
+
+.scoped-credential-banner-icon {
+  flex-shrink: 0;
+  color: var(--gold);
+}
+
+.scoped-credential-banner.is-critical .scoped-credential-banner-icon,
+.scoped-credential-banner.is-expired .scoped-credential-banner-icon {
+  color: var(--red);
+}
+
+.scoped-credential-banner-copy {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.scoped-credential-banner-headline {
+  color: var(--gold-hot, var(--gold));
+  font-weight: 600;
+}
+
+.scoped-credential-banner.is-critical .scoped-credential-banner-headline,
+.scoped-credential-banner.is-expired .scoped-credential-banner-headline {
+  color: var(--red);
+}
+
+.scoped-credential-banner-detail {
+  color: var(--muted);
+}
+
+.scoped-credential-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.scoped-credential-banner-action {
+  padding: 3px 9px;
+  border: 1px solid color-mix(in srgb, var(--gold) 55%, transparent);
+  background: var(--panel-2);
+  color: var(--gold-hot, var(--gold));
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.scoped-credential-banner.is-critical .scoped-credential-banner-action,
+.scoped-credential-banner.is-expired .scoped-credential-banner-action {
+  border-color: color-mix(in srgb, var(--red) 60%, transparent);
+  color: var(--ivory);
+}
+
+.scoped-credential-banner-action:hover,
+.scoped-credential-banner-action:focus-visible {
+  background: var(--panel-3);
+  outline: none;
+}
+
+.scoped-credential-banner-dismiss {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.scoped-credential-banner-dismiss:hover,
+.scoped-credential-banner-dismiss:focus-visible {
+  border-color: var(--line);
+  background: var(--panel-2);
+  color: var(--ivory);
   outline: none;
 }
 

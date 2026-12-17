@@ -8,6 +8,7 @@ import {
   createWheelScrollCoalescer,
   pushAlternateScreenState,
   resetAlternateScreenState,
+  shouldPreventTerminalTouchMove,
   terminalOutputDelay,
 } from "../src/client/src/terminal-pane-runtime.js";
 
@@ -168,4 +169,11 @@ test("touch scrolling direction-locks horizontal swipes without emitting wheel l
   assert.deepEqual(gesture.move(5, 42, 106, 20), { handled: true, lines: 0 });
   assert.deepEqual(gesture.move(5, 80, 118, 20), { handled: true, lines: 0 });
   assert.deepEqual(gesture.end(5), { handled: true, tap: false });
+});
+
+test("terminal touchmove shield prevents single-finger browser scroll/pull-to-refresh outside overlays", () => {
+  assert.equal(shouldPreventTerminalTouchMove(1, false), true);
+  assert.equal(shouldPreventTerminalTouchMove(1, true), false);
+  assert.equal(shouldPreventTerminalTouchMove(2, false), false);
+  assert.equal(shouldPreventTerminalTouchMove(0, false), false);
 });

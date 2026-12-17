@@ -106,6 +106,7 @@ import {
   createTouchScrollGesture,
   hasMouseTracking,
   mouseWheelSequence,
+  shouldPreventTerminalTouchMove,
   mouseReleaseSequence,
   mousePressSequence,
   runLabel,
@@ -448,6 +449,7 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
     let touchPointerUpListener: ((event: PointerEvent) => void) | undefined;
     let touchPointerCancelListener: ((event: PointerEvent) => void) | undefined;
     let touchPointerDownListener: ((event: PointerEvent) => void) | undefined;
+    let touchMoveScrollShieldListener: ((event: TouchEvent) => void) | undefined;
     let touchEndLinkShieldListener: ((event: TouchEvent) => void) | undefined;
     let terminalLinkClickListener: ((event: MouseEvent) => void) | undefined;
     let capturedTouchPointerId: number | null = null;
@@ -1275,6 +1277,9 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
       if (touchHostShell) {
         const isInsideLinkBanner = (target: EventTarget | null): boolean =>
           target instanceof Element && Boolean(target.closest(".terminal-link-banner"));
+        const isInsideTouchOverlay = (target: EventTarget | null): boolean =>
+          target instanceof Element
+          && Boolean(target.closest(".terminal-link-banner, .terminal-link-context-menu"));
         const releaseTouchCapture = (pointerId: number) => {
           if (capturedTouchPointerId !== pointerId) return;
           capturedTouchPointerId = null;
@@ -1357,8 +1362,23 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
             touchScroll.cancel();
           }
         };
+        touchMoveScrollShieldListener = (event) => {
+          if (!shouldPreventTerminalTouchMove(event.touches.length, isInsideTouchOverlay(event.target))) return;
+          // iOS WKWebView (Firefox iOS / Chrome iOS / Safari) ignores preventDefault()
+          // on pointermove for native UIScrollView bounce and pull-to-refresh; only a
+          // non-passive touchmove preventDefault() on the first move keeps downward
+          // terminal scroll swipes from triggering page reload.
+          if (event.cancelable) event.preventDefault();
+        };
         touchEndLinkShieldListener = (event) => {
-          if (isInsideLinkBanner(event.target) || touchDragged) return;
+          if (isInsideLinkBanner(event.target)) return;
+          if (touchDragged) {
+            // Stop ghostty-web's canvas touchend listener from focusing the hidden
+            // textarea and popping up the mobile virtual keyboard after a scroll swipe.
+            if (event.cancelable) event.preventDefault();
+            event.stopPropagation();
+            return;
+          }
           const touch = event.changedTouches[0];
           if (!touch) return;
           // ghostty-web registers a canvas touchend listener that unconditionally
@@ -1456,6 +1476,7 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
         touchHostShell.addEventListener("pointermove", touchPointerMoveListener, { passive: false });
         touchHostShell.addEventListener("pointerup", touchPointerUpListener);
         touchHostShell.addEventListener("pointercancel", touchPointerCancelListener);
+        touchHostShell.addEventListener("touchmove", touchMoveScrollShieldListener, { passive: false, capture: true });
         touchHostShell.addEventListener("touchend", touchEndLinkShieldListener, { capture: true });
         touchHostShell.addEventListener("click", terminalLinkClickListener, { capture: true });
       }
@@ -2083,6 +2104,7 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
       if (terminalHostShell && touchPointerMoveListener) terminalHostShell.removeEventListener("pointermove", touchPointerMoveListener);
       if (terminalHostShell && touchPointerUpListener) terminalHostShell.removeEventListener("pointerup", touchPointerUpListener);
       if (terminalHostShell && touchPointerCancelListener) terminalHostShell.removeEventListener("pointercancel", touchPointerCancelListener);
+      if (terminalHostShell && touchMoveScrollShieldListener) terminalHostShell.removeEventListener("touchmove", touchMoveScrollShieldListener, { capture: true });
       if (terminalHostShell && touchEndLinkShieldListener) terminalHostShell.removeEventListener("touchend", touchEndLinkShieldListener, { capture: true });
       if (terminalHostShell && terminalLinkClickListener) terminalHostShell.removeEventListener("click", terminalLinkClickListener, { capture: true });
       resetSynchronizedOutput(synchronizedOutputRef.current);

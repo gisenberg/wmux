@@ -211,6 +211,7 @@ export const authRoutes: readonly ApiRoute[] = [
         const credential = deps.scopedCredentials.rotate(
           match?.[1] as ScopedCredentialKind,
         );
+        deps.notifyScopedCredentialsChanged?.();
         sendJson(200, { credential }, { "cache-control": "no-store" });
       } catch (error) {
         if (error instanceof ScopedCredentialRotationError) {

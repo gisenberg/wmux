@@ -29,6 +29,7 @@ export function SettingsModal({
   keybindings,
   appleKeybindings,
   defaults = defaultSettings,
+  bootstrapScopedCredentials,
   onPreview,
   onSave,
   onCancel,
@@ -39,6 +40,7 @@ export function SettingsModal({
   keybindings: KeybindingMap;
   appleKeybindings: boolean;
   defaults?: WmuxSettings;
+  bootstrapScopedCredentials?: ScopedCredentialMetadata[];
   onPreview: (settings: WmuxSettings | null) => void;
   onSave: (settings: WmuxSettings) => void | Promise<void>;
   onCancel: () => void;
@@ -52,10 +54,15 @@ export function SettingsModal({
   const [sessionAuditLoading, setSessionAuditLoading] = useState(false);
   const [browserSessions, setBrowserSessions] = useState<BrowserSessionMetadata[]>([]);
   const [currentSessionId, setCurrentSessionId] = useState<string>();
-  const [scopedCredentials, setScopedCredentials] = useState<ScopedCredentialMetadata[]>([]);
+  const [scopedCredentials, setScopedCredentials] = useState<ScopedCredentialMetadata[]>(
+    () => bootstrapScopedCredentials ?? [],
+  );
+  const [canRotateScopedCredentials, setCanRotateScopedCredentials] = useState(false);
   const [securityLoading, setSecurityLoading] = useState(false);
   const [securityError, setSecurityError] = useState("");
-  const [securityAvailable, setSecurityAvailable] = useState(false);
+  const [securityAvailable, setSecurityAvailable] = useState(
+    () => Boolean(bootstrapScopedCredentials?.length),
+  );
 
   useEffect(() => {
     setDraft(normalizeSettings(settings, defaults.terminalFontSize));
@@ -67,7 +74,19 @@ export function SettingsModal({
     try {
       const authInfo = await api.authInfo();
       if (authInfo.browserAuthMode !== "login-only") {
-        setSecurityAvailable(false);
+        setBrowserSessions([]);
+        setCurrentSessionId(undefined);
+        try {
+          const credentialResponse = await api.scopedCredentials();
+          setScopedCredentials(credentialResponse.credentials);
+          setCanRotateScopedCredentials(true);
+          setSecurityAvailable(credentialResponse.credentials.length > 0);
+        } catch {
+          const fallback = bootstrapScopedCredentials ?? [];
+          setScopedCredentials(fallback);
+          setCanRotateScopedCredentials(false);
+          setSecurityAvailable(fallback.length > 0);
+        }
         return;
       }
       const [sessionResponse, credentialResponse] = await Promise.all([
@@ -77,13 +96,14 @@ export function SettingsModal({
       setBrowserSessions(sessionResponse.sessions);
       setCurrentSessionId(sessionResponse.currentSessionId);
       setScopedCredentials(credentialResponse.credentials);
+      setCanRotateScopedCredentials(true);
       setSecurityAvailable(true);
     } catch (error) {
       setSecurityError(error instanceof Error ? error.message : "Security inventory failed");
     } finally {
       setSecurityLoading(false);
     }
-  }, []);
+  }, [bootstrapScopedCredentials]);
 
   useEffect(() => {
     void loadSecurity();
@@ -178,6 +198,7 @@ export function SettingsModal({
       browserSessions={browserSessions}
       currentSessionId={currentSessionId}
       scopedCredentials={scopedCredentials}
+      canRotateScopedCredentials={canRotateScopedCredentials}
       securityAvailable={securityAvailable}
       securityLoading={securityLoading}
       securityError={securityError}

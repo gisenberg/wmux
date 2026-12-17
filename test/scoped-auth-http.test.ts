@@ -153,12 +153,33 @@ test("login-only enforces scoped REST and WebSocket transports end to end", asyn
     })).status, 401);
 
     const oldHelperToken = auth.helperToken!;
+    const beforeBootstrapRes = await fetch(`${base}/api/bootstrap`, { headers: browser });
+    assert.equal(beforeBootstrapRes.status, 200);
+    const beforeBootstrap = await beforeBootstrapRes.json() as {
+      scopedCredentials?: Array<{ kind: string; issuedAt: number; expiresAt: number; rotatable: boolean }>;
+    };
+    const beforeHelperMeta = beforeBootstrap.scopedCredentials?.find((entry) => entry.kind === "helper");
+    assert.ok(beforeHelperMeta, "bootstrap should include scoped credential expiry metadata");
+    assert.equal(beforeHelperMeta.rotatable, true);
+    assert.doesNotMatch(JSON.stringify(beforeBootstrap.scopedCredentials), new RegExp(oldHelperToken));
+
     const rotateHelper = await fetch(
       `${base}/api/auth/credentials/helper/rotate`,
       { method: "POST", headers: browser },
     );
     assert.equal(rotateHelper.status, 200);
+    const rotatedBody = await rotateHelper.json() as {
+      credential: { kind: string; issuedAt: number; expiresAt: number; rotatable: boolean };
+    };
     assert.notEqual(auth.helperToken, oldHelperToken);
+    const afterBootstrap = await (await fetch(`${base}/api/bootstrap`, { headers: browser })).json() as {
+      scopedCredentials?: Array<{ kind: string; issuedAt: number; expiresAt: number; rotatable: boolean }>;
+    };
+    const afterHelperMeta = afterBootstrap.scopedCredentials?.find((entry) => entry.kind === "helper");
+    assert.ok(afterHelperMeta);
+    assert.equal(afterHelperMeta.issuedAt, rotatedBody.credential.issuedAt);
+    assert.equal(afterHelperMeta.expiresAt, rotatedBody.credential.expiresAt);
+    assert.doesNotMatch(JSON.stringify(afterBootstrap.scopedCredentials), new RegExp(auth.helperToken!));
     assert.equal((await fetch(`${base}/api/notifications`, {
       method: "POST",
       headers: bearer(oldHelperToken),

@@ -417,6 +417,11 @@ export const createTouchScrollGesture = (thresholdPx = 8): TouchScrollGesture =>
   };
 };
 
+export const shouldPreventTerminalTouchMove = (
+  touchCount: number,
+  insideInteractiveOverlay: boolean,
+): boolean => touchCount === 1 && !insideInteractiveOverlay;
+
 export const shouldShieldTerminalBeforeResume = (
   inactiveTabStreaming: "suspend" | "live",
   tabVisible: boolean,
