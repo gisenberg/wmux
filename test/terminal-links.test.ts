@@ -913,4 +913,56 @@ test("terminal link detection keeps adjacent packed table rows separate and supp
     start: { x: 7, y: 0 },
     end: { x: 24, y: 1 },
   });
+
+  // Packed multi-column table with relative .gemini/... paths and no blank lines between entries
+  // must keep each row's wrapped link separate rather than concatenating across rows.
+  const packedRelativeLines = [
+    "   Method                                           │ 24 fps Animation                                                        │ In-Game Brass Frame (1080p)                                                   │ Honest Take",
+    "  ──────────────────────────────────────────────────┼─────────────────────────────────────────────────────────────────────────┼───────────────────────────────────────────────────────────────────────────────┼────────────────",
+    "   1 · Blender Cycles 3D + Freestyle Ink (Colab L4) │ .gemini/antigravity-cli/brain/95e77609-ae31-4af9-9f83-d52bc22cb0ae/putt │ .gemini/antigravity-cli/brain/95e77609-ae31-4af9-9f83-d52bc22cb0ae/putt_shoot │ Best raw 3D",
+    "                                                    │ _shootout/method1_blender.gif                                           │ out/in_game_method1_blender.png                                               │ diorama look",
+    "   2 · Layered 2D Macro Plate + Foreground Lip Mask │ .gemini/antigravity-cli/brain/95e77609-ae31-4af9-9f83-d52bc22cb0ae/putt │ .gemini/antigravity-cli/brain/95e77609-ae31-4af9-9f83-d52bc22cb0ae/putt_shoot │ Strongest match",
+    "                                                    │ _shootout/method2_layered_2d.gif                                        │ out/in_game_method2_layered_2d.png                                            │ to the game",
+    "   3 · Live Godot 3D SubViewport + Cel Ink          │ .gemini/antigravity-cli/brain/95e77609-ae31-4af9-9f83-d52bc22cb0ae/putt │ .gemini/antigravity-cli/brain/95e77609-ae31-4af9-9f83-d52bc22cb0ae/putt_shoot │ Zero pre-baked",
+    "                                                    │ _shootout/method3_godot_3d.gif                                          │ out/in_game_method3_godot_3d.png                                              │ sprite assets",
+  ];
+  const packedRelCols = Math.max(...packedRelativeLines.map((line) => line.length));
+  const packedRelBuf = makeBuffer(
+    packedRelativeLines.map((text) => ({ text, cols: packedRelCols })),
+    packedRelCols,
+  );
+  const relOpts = { cwd: "/home/iceparrot", localFiles: true };
+  assert.deepEqual(
+    findTerminalUrlLinks(packedRelBuf, 2, relOpts).map((m) => m.text),
+    [
+      "file:///home/iceparrot/.gemini/antigravity-cli/brain/95e77609-ae31-4af9-9f83-d52bc22cb0ae/putt_shootout/method1_blender.gif",
+      "file:///home/iceparrot/.gemini/antigravity-cli/brain/95e77609-ae31-4af9-9f83-d52bc22cb0ae/putt_shootout/in_game_method1_blender.png",
+    ],
+  );
+  assert.deepEqual(
+    findTerminalUrlLinks(packedRelBuf, 3, relOpts).map((m) => m.text),
+    findTerminalUrlLinks(packedRelBuf, 2, relOpts).map((m) => m.text),
+  );
+  assert.deepEqual(
+    findTerminalUrlLinks(packedRelBuf, 4, relOpts).map((m) => m.text),
+    [
+      "file:///home/iceparrot/.gemini/antigravity-cli/brain/95e77609-ae31-4af9-9f83-d52bc22cb0ae/putt_shootout/method2_layered_2d.gif",
+      "file:///home/iceparrot/.gemini/antigravity-cli/brain/95e77609-ae31-4af9-9f83-d52bc22cb0ae/putt_shootout/in_game_method2_layered_2d.png",
+    ],
+  );
+  assert.deepEqual(
+    findTerminalUrlLinks(packedRelBuf, 5, relOpts).map((m) => m.text),
+    findTerminalUrlLinks(packedRelBuf, 4, relOpts).map((m) => m.text),
+  );
+  assert.deepEqual(
+    findTerminalUrlLinks(packedRelBuf, 6, relOpts).map((m) => m.text),
+    [
+      "file:///home/iceparrot/.gemini/antigravity-cli/brain/95e77609-ae31-4af9-9f83-d52bc22cb0ae/putt_shootout/method3_godot_3d.gif",
+      "file:///home/iceparrot/.gemini/antigravity-cli/brain/95e77609-ae31-4af9-9f83-d52bc22cb0ae/putt_shootout/in_game_method3_godot_3d.png",
+    ],
+  );
+  assert.deepEqual(
+    findTerminalUrlLinks(packedRelBuf, 7, relOpts).map((m) => m.text),
+    findTerminalUrlLinks(packedRelBuf, 6, relOpts).map((m) => m.text),
+  );
 });
