@@ -11,6 +11,7 @@ import {
   Image as ImageIcon,
   Maximize2,
   Minimize2,
+  Music,
   Pencil,
   RefreshCw,
   Table2,
@@ -18,6 +19,7 @@ import {
   X,
 } from "lucide-react";
 import { api, type FilePreviewPayload } from "./api";
+import { AudioPreviewPlayer } from "./AudioPreviewPlayer";
 import { ImageAnnotator } from "./ImageAnnotator";
 
 export type WorkspacePreviewEntry =
@@ -218,6 +220,7 @@ const MarkdownLocalImage = memo(function MarkdownLocalImage({
   }, [baseDir, isRemoteOrData, src]);
 
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
+  const [previewBlob, setPreviewBlob] = useState<Blob | null>(null);
   const [failed, setFailed] = useState(false);
 
   useEffect(() => {
@@ -820,6 +823,7 @@ export const PreviewSidePanel = memo(function PreviewSidePanel({
   const [fileLoading, setFileLoading] = useState(false);
   const [fileError, setFileError] = useState<string | null>(null);
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
+  const [previewBlob, setPreviewBlob] = useState<Blob | null>(null);
   const [imageActualSize, setImageActualSize] = useState(false);
   const [imageAnnotating, setImageAnnotating] = useState(false);
   const [viewMode, setViewMode] = useState<"rendered" | "raw">(
@@ -875,6 +879,7 @@ export const PreviewSidePanel = memo(function PreviewSidePanel({
       setFileLoading(false);
       setFileError(null);
       setBlobUrl(null);
+      setPreviewBlob(null);
       return;
     }
 
@@ -883,16 +888,18 @@ export const PreviewSidePanel = memo(function PreviewSidePanel({
     setFileLoading(true);
     setFileError(null);
     setBlobUrl(null);
+    setPreviewBlob(null);
 
     const load = async () => {
       try {
         const payload = await api.previewFile(entry.path);
         if (cancelled) return;
         setFilePayload(payload);
-        if (payload.kind === "image" || payload.kind === "pdf") {
+        if (payload.kind === "image" || payload.kind === "pdf" || payload.kind === "audio") {
           const blob = await api.fetchPreviewFileBlob(entry.path);
           if (cancelled) return;
           createdObjectUrl = URL.createObjectURL(blob);
+          setPreviewBlob(blob);
           setBlobUrl(createdObjectUrl);
         }
         setFileLoading(false);
@@ -962,13 +969,15 @@ export const PreviewSidePanel = memo(function PreviewSidePanel({
       ? Globe
       : filePayload?.kind === "image"
         ? ImageIcon
-        : filePayload?.kind === "markdown"
-          ? FileText
-          : isCsvOrTsv
-            ? Table2
-            : filePayload?.kind === "text"
-              ? FileCode
-              : File;
+        : filePayload?.kind === "audio"
+          ? Music
+          : filePayload?.kind === "markdown"
+            ? FileText
+            : isCsvOrTsv
+              ? Table2
+              : filePayload?.kind === "text"
+                ? FileCode
+                : File;
 
   const renderedToggleLabel = isCsvOrTsv
     ? viewMode === "rendered"
@@ -1239,6 +1248,20 @@ export const PreviewSidePanel = memo(function PreviewSidePanel({
             />
           ) : (
             <div className="preview-side-panel-state">Loading image…</div>
+          )
+        ) : filePayload?.kind === "audio" ? (
+          blobUrl ? (
+            <AudioPreviewPlayer
+              src={blobUrl}
+              blob={previewBlob}
+              name={filePayload.name}
+              ext={filePayload.ext}
+              mimeType={filePayload.mimeType}
+              bytesLabel={formatByteSize(filePayload.bytes)}
+              realPath={filePayload.realPath}
+            />
+          ) : (
+            <div className="preview-side-panel-state">Loading audio…</div>
           )
         ) : filePayload?.kind === "pdf" ? (
           blobUrl ? (

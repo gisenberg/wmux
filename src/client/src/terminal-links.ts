@@ -49,6 +49,16 @@ interface LinkSegment {
   text: string;
 }
 
+interface TableCellGeometry {
+  row: number;
+  leftSepCol: number;
+  rightSepCol: number;
+  contentStart: number;
+  contentEnd: number;
+  text: string;
+  empty: boolean;
+}
+
 interface LinkDetectorInternals {
   providers?: ILinkProvider[];
   invalidateCache?: () => void;
@@ -111,16 +121,28 @@ const URL_SCHEME_PREFIX =
 const URL_REGEX =
   /(?<![a-z0-9_+-])(?:(?:mailto:|tel:|magnet:|news:)|([a-z][a-z0-9+.-]{1,31}):\/\/)[\w\-.~:\/?#@!$&*+,;=%()]+/gi;
 const LOCAL_FILE_EXT_PATTERN =
-  "md|markdown|mdx|html|htm|txt|log|json|jsonl|yaml|yml|toml|ini|conf|cfg|csv|tsv|xml|svg|png|jpe?g|gif|webp|avif|bmp|ico|pdf|tsx?|jsx?|mjs|cjs|py|sh|bash|zsh|css|scss|rs|go|c|h|cpp|hpp|java|rb|sql|diff|patch|service|timer";
+  "md|markdown|mdx|html|htm|txt|log|json|jsonl|yaml|yml|toml|ini|conf|cfg|csv|tsv|xml|svg|png|jpe?g|gif|webp|avif|bmp|ico|pdf|wav|wave|ogg|oga|opus|mp3|flac|m4a|aac|weba|aiff?|tsx?|jsx?|mjs|cjs|py|sh|bash|zsh|css|scss|rs|go|c|h|cpp|hpp|java|rb|sql|diff|patch|service|timer";
 const LOCAL_FILE_ANCHOR_PATTERN = "(?::(\\d+)(?:-(\\d+)|:(\\d+))?|#(L?\\d+(?:-L?\\d+)?))?";
-const LOCAL_FILE_PATH_REGEX = new RegExp(
-  `(?<![a-zA-Z0-9_./:~-])(\\/(?:[A-Za-z0-9._@+-]+\\/)+[A-Za-z0-9._@+-]+\\.(?:${LOCAL_FILE_EXT_PATTERN}))${LOCAL_FILE_ANCHOR_PATTERN}(?![A-Za-z0-9_./:-])`,
-  "gi",
+const ANCHORED_LOCAL_FILE_PATH_REGEX = new RegExp(
+  `^(\\/(?:[A-Za-z0-9._@+-]+\\/)+[A-Za-z0-9._@+-]+\\.(?:${LOCAL_FILE_EXT_PATTERN}))${LOCAL_FILE_ANCHOR_PATTERN}(?![A-Za-z0-9_./:-])`,
+  "i",
 );
-const RELATIVE_FILE_PATH_REGEX = new RegExp(
-  `(?<![a-zA-Z0-9_./:~-])((?:~\\/|\\.\\/|(?![0-9]+\\/)[A-Za-z0-9._@+-]+\\/)(?:[A-Za-z0-9._@+-]+\\/)*[A-Za-z0-9._@+-]+\\.(?:${LOCAL_FILE_EXT_PATTERN}))${LOCAL_FILE_ANCHOR_PATTERN}(?![A-Za-z0-9_./:-])`,
-  "gi",
+const ANCHORED_RELATIVE_FILE_PATH_REGEX = new RegExp(
+  `^((?:~\\/|\\.\\/|(?![0-9]+\\/)[A-Za-z0-9._@+-]+\\/)(?:[A-Za-z0-9._@+-]+\\/)*[A-Za-z0-9._@+-]+\\.(?:${LOCAL_FILE_EXT_PATTERN}))${LOCAL_FILE_ANCHOR_PATTERN}(?![A-Za-z0-9_./:-])`,
+  "i",
 );
+const LOCAL_PATH_START_REGEX =
+  /(?<![a-zA-Z0-9_./:~-])\/[A-Za-z0-9._@+-]+(?:\/[A-Za-z0-9._@+-]*)*(?::\d+(?:-\d+|:\d+)?|#L?\d+(?:-L?\d+)?)?/g;
+const RELATIVE_PATH_START_REGEX =
+  /(?<![a-zA-Z0-9_./:~-])(?:~\/|\.\/|(?![0-9]+\/)[A-Za-z0-9._@+-]+\/)[A-Za-z0-9._@+-]*(?:\/[A-Za-z0-9._@+-]*)*(?::\d+(?:-\d+|:\d+)?|#L?\d+(?:-L?\d+)?)?/g;
+const PATH_CONT_REGEX = /^[A-Za-z0-9._@+/:~#-]+/;
+const COMPLETE_LOCAL_PATH_END_REGEX = new RegExp(
+  `\\.(?:${LOCAL_FILE_EXT_PATTERN})${LOCAL_FILE_ANCHOR_PATTERN}$`,
+  "i",
+);
+const NEW_LOCAL_PATH_ROOT_REGEX = /^(?:\/|~\/|\.\/)/;
+const TABLE_COL_SEP_CHARS = new Set(["│", "┃", "║", "┆", "┇", "┊", "┋"]);
+const TABLE_RULE_ONLY_REGEX = /^[\s─━═┼╋╬├┤┬┴┌┐└┘╞╡╪╟╢╫│┃║┆┇┊┋]+$/;
 const URL_CONT_REGEX = /^[\w\-.~:\/?#@!$&*+,;=%()]+/;
 const TRAILING_PUNCTUATION = /[.,;!?\]]+$/;
 const URL_SYNTAX_CHAR = /[/?&=+%_~#@:0-9-]/;
@@ -361,6 +383,371 @@ const encodeLocalPathToFileUrl = (
   return fileUrl;
 };
 
+const parseTableRowCells = (
+  row: number,
+  text: string,
+  allowSingleColContinuation = false,
+): TableCellGeometry[] | null => {
+  if (!text || TABLE_RULE_ONLY_REGEX.test(text)) return null;
+  const sepCols: number[] = [];
+  for (let col = 0; col < text.length; col += 1) {
+    if (TABLE_COL_SEP_CHARS.has(text[col]!)) {
+      sepCols.push(col);
+    }
+  }
+  if (sepCols.length === 0) return null;
+
+  const hasLeftOutside = text.slice(0, sepCols[0]!).trim().length > 0;
+  const hasRightOutside = text.slice(sepCols[sepCols.length - 1]! + 1).trim().length > 0;
+  const isMultiColumn =
+    sepCols.length >= 3 ||
+    (sepCols.length === 2 && (hasLeftOutside || hasRightOutside || allowSingleColContinuation)) ||
+    (sepCols.length === 1 && sepCols[0]! > 0 && (hasLeftOutside || allowSingleColContinuation));
+  if (!isMultiColumn) return null;
+
+  const boundaries = [-1, ...sepCols, text.length];
+  const cells: TableCellGeometry[] = [];
+  for (let i = 0; i < boundaries.length - 1; i += 1) {
+    const leftSepCol = boundaries[i]!;
+    const rightSepCol = boundaries[i + 1]!;
+    let contentStart = leftSepCol + 1;
+    while (contentStart < rightSepCol && text[contentStart] === " ") contentStart += 1;
+    let contentEnd = rightSepCol - 1;
+    while (contentEnd >= contentStart && text[contentEnd] === " ") contentEnd -= 1;
+    const empty = contentEnd < contentStart;
+    cells.push({
+      row,
+      leftSepCol,
+      rightSepCol,
+      contentStart: empty ? -1 : contentStart,
+      contentEnd: empty ? -1 : contentEnd,
+      text: empty ? "" : text.slice(contentStart, contentEnd + 1),
+      empty,
+    });
+  }
+  return cells;
+};
+
+const resolveRelativeLocalPath = (
+  relPath: string,
+  cwd: string | undefined,
+  homeDir: string | undefined,
+): string | null => {
+  if (!cwd || !relPath || relPath.includes("/../") || relPath.startsWith("../")) return null;
+  if (relPath.startsWith("~/")) {
+    return homeDir ? `${homeDir}/${relPath.slice(2)}` : null;
+  }
+  if (relPath.startsWith("./")) {
+    return cwd === "/" ? `/${relPath.slice(2)}` : `${cwd}/${relPath.slice(2)}`;
+  }
+  return cwd === "/" ? `/${relPath}` : `${cwd}/${relPath}`;
+};
+
+const segmentSpanOnRow = (
+  segments: readonly LinkSegment[],
+  matchedLength: number,
+  targetRow: number,
+): { startCol: number; endCol: number } | null => {
+  let remaining = matchedLength;
+  for (const seg of segments) {
+    if (remaining <= 0) break;
+    const used = Math.min(seg.text.length, remaining);
+    if (seg.row === targetRow) {
+      return {
+        startCol: seg.startCol,
+        endCol: seg.startCol + used - 1,
+      };
+    }
+    remaining -= used;
+  }
+  return null;
+};
+
+const segmentEndPosition = (
+  segments: readonly LinkSegment[],
+  matchedLength: number,
+): { x: number; y: number } | null => {
+  let remaining = matchedLength;
+  for (const seg of segments) {
+    if (remaining <= seg.text.length) {
+      return {
+        x: seg.startCol + remaining - 1,
+        y: seg.row,
+      };
+    }
+    remaining -= seg.text.length;
+  }
+  return null;
+};
+
+const findTableCellLinks = (
+  getRow: (row: number) => RowGeometry | null,
+  targetRow: number,
+  localFileLinks: boolean,
+  cwd: string | undefined,
+  homeDir: string | undefined,
+): TerminalUrlLinkMatch[] | null => {
+  const targetGeom = getRow(targetRow);
+  if (!targetGeom || targetGeom.empty) return null;
+
+  let targetCells = parseTableRowCells(targetRow, targetGeom.text, false);
+  if (!targetCells) {
+    // Handle continuation rows of a 2- or 3-column borderless table where outer
+    // columns are blank (so only 1-2 │ separators appear with whitespace outside).
+    const candidate = parseTableRowCells(targetRow, targetGeom.text, true);
+    if (!candidate) return null;
+    const candidateSeps = candidate
+      .slice(0, -1)
+      .map((cell) => cell.rightSepCol);
+    let confirmed = false;
+    for (let delta = 1; delta <= MAX_WRAP_ROWS && !confirmed; delta += 1) {
+      for (const neighborRow of [targetRow - delta, targetRow + delta]) {
+        const neighbor = getRow(neighborRow);
+        if (!neighbor) continue;
+        const neighborCells = parseTableRowCells(neighborRow, neighbor.text, false);
+        if (
+          neighborCells &&
+          candidateSeps.every((sep) => neighborCells.some((cell) => cell.rightSepCol === sep))
+        ) {
+          confirmed = true;
+          break;
+        }
+      }
+    }
+    if (!confirmed) return null;
+    targetCells = candidate;
+  }
+
+  const rowCellsCache = new Map<number, TableCellGeometry[] | null>();
+  rowCellsCache.set(targetRow, targetCells);
+  const getCellAt = (
+    row: number,
+    leftSepCol: number,
+    rightSepCol: number,
+  ): TableCellGeometry | null => {
+    if (!rowCellsCache.has(row)) {
+      const geom = getRow(row);
+      rowCellsCache.set(row, geom ? parseTableRowCells(row, geom.text, true) : null);
+    }
+    const cells = rowCellsCache.get(row);
+    if (!cells) return null;
+    return (
+      cells.find((cell) => cell.leftSepCol === leftSepCol && cell.rightSepCol === rightSepCol) ??
+      null
+    );
+  };
+
+  const results: TerminalUrlLinkMatch[] = [];
+  const pushCellMatch = (url: string, startCol: number, endCol: number) => {
+    const overlaps = results.some(
+      (existing) =>
+        isPositionInsideRange(startCol, targetRow, existing.range) ||
+        isPositionInsideRange(endCol, targetRow, existing.range) ||
+        (existing.range.start.y === targetRow &&
+          existing.range.end.y === targetRow &&
+          existing.range.start.x >= startCol &&
+          existing.range.end.x <= endCol),
+    );
+    if (overlaps) return;
+    results.push({
+      text: url,
+      range: {
+        start: { x: startCol, y: targetRow },
+        end: { x: endCol, y: targetRow },
+      },
+    });
+  };
+
+  for (const targetCell of targetCells) {
+    if (targetCell.empty) continue;
+
+    // Collect contiguous non-empty rows of this table column around targetRow.
+    const colCells: TableCellGeometry[] = [];
+    for (let r = targetRow - 1; r >= Math.max(0, targetRow - MAX_WRAP_ROWS); r -= 1) {
+      const cell = getCellAt(r, targetCell.leftSepCol, targetCell.rightSepCol);
+      if (!cell || cell.empty) break;
+      colCells.unshift(cell);
+    }
+    colCells.push(targetCell);
+    for (let r = targetRow + 1; r <= targetRow + MAX_WRAP_ROWS; r += 1) {
+      const cell = getCellAt(r, targetCell.leftSepCol, targetCell.rightSepCol);
+      if (!cell || cell.empty) break;
+      colCells.push(cell);
+    }
+
+    const canWrapFromCell = (
+      curCell: TableCellGeometry,
+      nextCell: TableCellGeometry,
+      contText: string,
+      assembledSoFar: string,
+      isPath: boolean,
+    ): boolean => {
+      if (!contText) return false;
+      if (URL_SCHEME_PREFIX.test(contText)) return false;
+      if (
+        isPath &&
+        COMPLETE_LOCAL_PATH_END_REGEX.test(assembledSoFar) &&
+        NEW_LOCAL_PATH_ROOT_REGEX.test(contText)
+      ) {
+        return false;
+      }
+      const rightMargin = curCell.rightSepCol - 1 - curCell.contentEnd;
+      if (rightMargin <= 2) return true;
+      return (
+        contText.length > Math.max(0, rightMargin - 1) &&
+        (/[/.:_-]$/.test(assembledSoFar) || nextCell.contentStart === curCell.contentStart)
+      );
+    };
+
+    // Track cells already consumed by an assembled link starting above.
+    const claimedRanges: Array<{ row: number; startCol: number; endCol: number }> = [];
+    const isClaimed = (row: number, col: number): boolean =>
+      claimedRanges.some((r) => r.row === row && col >= r.startCol && col <= r.endCol);
+
+    for (let i = 0; i < colCells.length; i += 1) {
+      const startCell = colCells[i]!;
+      if (startCell.row > targetRow) break;
+
+      // 1) URLs wrapped inside this table column.
+      URL_REGEX.lastIndex = 0;
+      let urlMatch = URL_REGEX.exec(startCell.text);
+      while (urlMatch !== null) {
+        const hierarchicalScheme = urlMatch[1]?.toLowerCase();
+        if (
+          hierarchicalScheme &&
+          (hierarchicalScheme === "file"
+            ? !localFileLinks
+            : BLOCKED_URL_SCHEMES.has(hierarchicalScheme))
+        ) {
+          urlMatch = URL_REGEX.exec(startCell.text);
+          continue;
+        }
+        const startCol = startCell.contentStart + urlMatch.index;
+        const endCol = startCol + urlMatch[0].length - 1;
+        if (isClaimed(startCell.row, startCol)) {
+          urlMatch = URL_REGEX.exec(startCell.text);
+          continue;
+        }
+        const segments: LinkSegment[] = [
+          { row: startCell.row, startCol, endCol, text: urlMatch[0] },
+        ];
+        let segIdx = i;
+        let curCell = startCell;
+        let curEndCol = endCol;
+        let assembledSoFar = urlMatch[0];
+        while (curEndCol === curCell.contentEnd && segIdx + 1 < colCells.length) {
+          const nextCell = colCells[segIdx + 1]!;
+          const contMatch = URL_CONT_REGEX.exec(nextCell.text);
+          if (!contMatch) break;
+          const contText = contMatch[0];
+          if (!canWrapFromCell(curCell, nextCell, contText, assembledSoFar, false)) break;
+          const contEndCol = nextCell.contentStart + contText.length - 1;
+          segments.push({
+            row: nextCell.row,
+            startCol: nextCell.contentStart,
+            endCol: contEndCol,
+            text: contText,
+          });
+          assembledSoFar += contText;
+          segIdx += 1;
+          curCell = nextCell;
+          curEndCol = contEndCol;
+        }
+        const assembled = trimAssembledUrl(segments);
+        if (assembled && isClickableTerminalLinkUrl(assembled.text)) {
+          for (const seg of segments) {
+            claimedRanges.push({ row: seg.row, startCol: seg.startCol, endCol: seg.endCol });
+          }
+          const span = segmentSpanOnRow(segments, assembled.text.length, targetRow);
+          if (span) pushCellMatch(assembled.text, span.startCol, span.endCol);
+        }
+        urlMatch = URL_REGEX.exec(startCell.text);
+      }
+
+      // 2) Standalone POSIX file paths (absolute or relative) wrapped inside this table column.
+      if (!localFileLinks) continue;
+      const scanPathStarts = (startRegex: RegExp, anchoredRegex: RegExp, isRelative: boolean) => {
+        startRegex.lastIndex = 0;
+        let pathStart = startRegex.exec(startCell.text);
+        while (pathStart !== null) {
+          const startCol = startCell.contentStart + pathStart.index;
+          const endCol = startCol + pathStart[0].length - 1;
+          if (isClaimed(startCell.row, startCol)) {
+            pathStart = startRegex.exec(startCell.text);
+            continue;
+          }
+          const segments: LinkSegment[] = [
+            { row: startCell.row, startCol, endCol, text: pathStart[0] },
+          ];
+          let segIdx = i;
+          let curCell = startCell;
+          let curEndCol = endCol;
+          let assembledSoFar = pathStart[0];
+          while (curEndCol === curCell.contentEnd && segIdx + 1 < colCells.length) {
+            const nextCell = colCells[segIdx + 1]!;
+            const contMatch = PATH_CONT_REGEX.exec(nextCell.text);
+            if (!contMatch) break;
+            const contText = contMatch[0];
+            if (!canWrapFromCell(curCell, nextCell, contText, assembledSoFar, true)) break;
+            const contEndCol = nextCell.contentStart + contText.length - 1;
+            segments.push({
+              row: nextCell.row,
+              startCol: nextCell.contentStart,
+              endCol: contEndCol,
+              text: contText,
+            });
+            assembledSoFar += contText;
+            segIdx += 1;
+            curCell = nextCell;
+            curEndCol = contEndCol;
+          }
+          const fullMatch = anchoredRegex.exec(assembledSoFar);
+          if (fullMatch && fullMatch[1]) {
+            const rawPath = fullMatch[1];
+            const resolved = isRelative
+              ? resolveRelativeLocalPath(rawPath, cwd, homeDir)
+              : !rawPath.includes("/../") && !rawPath.endsWith("/..")
+                ? rawPath
+                : null;
+            if (resolved) {
+              const fileUrl = encodeLocalPathToFileUrl(
+                resolved,
+                fullMatch[2],
+                fullMatch[3],
+                fullMatch[4],
+                fullMatch[5],
+              );
+              if (isSidePanelFileLinkUrl(fileUrl)) {
+                let rem = fullMatch[0].length;
+                for (const seg of segments) {
+                  if (rem <= 0) break;
+                  const used = Math.min(seg.text.length, rem);
+                  claimedRanges.push({
+                    row: seg.row,
+                    startCol: seg.startCol,
+                    endCol: seg.startCol + used - 1,
+                  });
+                  rem -= used;
+                }
+                const span = segmentSpanOnRow(segments, fullMatch[0].length, targetRow);
+                if (span) pushCellMatch(fileUrl, span.startCol, span.endCol);
+              }
+            }
+          }
+          pathStart = startRegex.exec(startCell.text);
+        }
+      };
+
+      scanPathStarts(LOCAL_PATH_START_REGEX, ANCHORED_LOCAL_FILE_PATH_REGEX, false);
+      if (cwd) {
+        scanPathStarts(RELATIVE_PATH_START_REGEX, ANCHORED_RELATIVE_FILE_PATH_REGEX, true);
+      }
+    }
+  }
+
+  return results;
+};
+
 export const findTerminalUrlLinks = (
   buffer: TerminalLinkBuffer,
   targetRow: number,
@@ -375,6 +762,17 @@ export const findTerminalUrlLinks = (
 
   const target = getRow(targetRow);
   if (!target || target.empty) return [];
+
+  const cwd = localFileLinks ? resolveLookupCwd(options) : undefined;
+  const homeDir = cwd ? inferHomeDirFromCwd(cwd) : undefined;
+
+  // If targetRow belongs to a multi-column box-drawing table (e.g. Markdown
+  // tables rendered by agy/Codex/Rich), resolve links within each table column
+  // so wrapped paths/URLs reassemble cleanly without bleeding across │ borders.
+  const tableMatches = findTableCellLinks(getRow, targetRow, localFileLinks, cwd, homeDir);
+  if (tableMatches !== null) {
+    return tableMatches;
+  }
 
   // Walk backward to locate the top of any soft- or hard-wrapped block
   // that might contain a URL continuing onto targetRow.
@@ -545,89 +943,93 @@ export const findTerminalUrlLinks = (
 
     // Also detect standalone POSIX file paths (absolute /path/to/file.ext, or
     // relative ./file.md / dir/file.html / ~/file.md when pane cwd is known)
-    // with optional :line, :line:col, :start-end, or #Lstart-Lend anchors.
-    if (row === targetRow && localFileLinks) {
-      const pushPathMatch = (
-        filePath: string,
-        startCol: number,
-        endCol: number,
-        colonLine?: string,
-        colonEnd?: string,
-        colonCol?: string,
-        hashAnchor?: string,
+    // including soft-wrapped terminal continuations, with optional :line,
+    // :line:col, :start-end, or #Lstart-Lend anchors.
+    if (localFileLinks) {
+      const scanWrappedLocalPaths = (
+        startRegex: RegExp,
+        anchoredRegex: RegExp,
+        isRelative: boolean,
       ) => {
-        const overlapsExisting = found.some(
-          (existing) =>
-            isPositionInsideRange(startCol, row, existing.range) ||
-            isPositionInsideRange(endCol, row, existing.range) ||
-            (existing.range.start.y === row &&
-              existing.range.end.y === row &&
-              existing.range.start.x >= startCol &&
-              existing.range.end.x <= endCol),
-        );
-        if (overlapsExisting || filePath.includes("/../") || filePath.endsWith("/..")) return;
-        const fileUrl = encodeLocalPathToFileUrl(filePath, colonLine, colonEnd, colonCol, hashAnchor);
-        if (isSidePanelFileLinkUrl(fileUrl)) {
-          found.push({
-            text: fileUrl,
-            range: {
-              start: { x: startCol, y: row },
-              end: { x: endCol, y: row },
-            },
-          });
+        startRegex.lastIndex = 0;
+        let pathStart = startRegex.exec(scanSlice);
+        while (pathStart !== null) {
+          const matchStartCol = scanStart + pathStart.index;
+          const matchEndCol = matchStartCol + pathStart[0].length - 1;
+          if (found.some((existing) => isPositionInsideRange(matchStartCol, row, existing.range))) {
+            pathStart = startRegex.exec(scanSlice);
+            continue;
+          }
+          const segments: LinkSegment[] = [
+            { row, startCol: matchStartCol, endCol: matchEndCol, text: pathStart[0] },
+          ];
+          let curGeom = startGeom;
+          let curSegEndCol = matchEndCol;
+          let wrapCount = 0;
+          while (curSegEndCol === curGeom.contentEnd && wrapCount < MAX_WRAP_ROWS) {
+            const nextGeom = getRow(curGeom.row + 1);
+            if (!nextGeom || nextGeom.empty || !nextGeom.isWrapped) break;
+            const contMatch = PATH_CONT_REGEX.exec(nextGeom.text);
+            if (!contMatch) break;
+            const contText = contMatch[0];
+            const contEndCol = contText.length - 1;
+            segments.push({
+              row: nextGeom.row,
+              startCol: 0,
+              endCol: contEndCol,
+              text: contText,
+            });
+            curGeom = nextGeom;
+            curSegEndCol = contEndCol;
+            wrapCount += 1;
+          }
+          const assembledRaw = segments.map((seg) => seg.text).join("");
+          const fullMatch = anchoredRegex.exec(assembledRaw);
+          if (fullMatch && fullMatch[1]) {
+            const rawPath = fullMatch[1];
+            const resolved = isRelative
+              ? resolveRelativeLocalPath(rawPath, cwd, homeDir)
+              : !rawPath.includes("/../") && !rawPath.endsWith("/..")
+                ? rawPath
+                : null;
+            const endPos = resolved ? segmentEndPosition(segments, fullMatch[0].length) : null;
+            if (resolved && endPos) {
+              const overlapsExisting = found.some(
+                (existing) =>
+                  isPositionInsideRange(matchStartCol, row, existing.range) ||
+                  isPositionInsideRange(endPos.x, endPos.y, existing.range) ||
+                  (existing.range.start.y === row &&
+                    existing.range.end.y === endPos.y &&
+                    existing.range.start.x >= matchStartCol &&
+                    existing.range.end.x <= endPos.x),
+              );
+              if (!overlapsExisting) {
+                const fileUrl = encodeLocalPathToFileUrl(
+                  resolved,
+                  fullMatch[2],
+                  fullMatch[3],
+                  fullMatch[4],
+                  fullMatch[5],
+                );
+                if (isSidePanelFileLinkUrl(fileUrl)) {
+                  found.push({
+                    text: fileUrl,
+                    range: {
+                      start: { x: matchStartCol, y: row },
+                      end: endPos,
+                    },
+                  });
+                }
+              }
+            }
+          }
+          pathStart = startRegex.exec(scanSlice);
         }
       };
 
-      LOCAL_FILE_PATH_REGEX.lastIndex = 0;
-      let pathMatch = LOCAL_FILE_PATH_REGEX.exec(scanSlice);
-      while (pathMatch !== null) {
-        const rawMatch = pathMatch[0];
-        const filePath = pathMatch[1];
-        if (filePath) {
-          pushPathMatch(
-            filePath,
-            scanStart + pathMatch.index,
-            scanStart + pathMatch.index + rawMatch.length - 1,
-            pathMatch[2],
-            pathMatch[3],
-            pathMatch[4],
-            pathMatch[5],
-          );
-        }
-        pathMatch = LOCAL_FILE_PATH_REGEX.exec(scanSlice);
-      }
-
-      const cwd = resolveLookupCwd(options);
+      scanWrappedLocalPaths(LOCAL_PATH_START_REGEX, ANCHORED_LOCAL_FILE_PATH_REGEX, false);
       if (cwd) {
-        const homeDir = inferHomeDirFromCwd(cwd);
-        RELATIVE_FILE_PATH_REGEX.lastIndex = 0;
-        let relMatch = RELATIVE_FILE_PATH_REGEX.exec(scanSlice);
-        while (relMatch !== null) {
-          const rawMatch = relMatch[0];
-          const relPath = relMatch[1];
-          if (relPath && !relPath.includes("/../") && !relPath.startsWith("../")) {
-            let resolved: string | null = null;
-            if (relPath.startsWith("~/")) {
-              if (homeDir) resolved = `${homeDir}/${relPath.slice(2)}`;
-            } else if (relPath.startsWith("./")) {
-              resolved = cwd === "/" ? `/${relPath.slice(2)}` : `${cwd}/${relPath.slice(2)}`;
-            } else {
-              resolved = cwd === "/" ? `/${relPath}` : `${cwd}/${relPath}`;
-            }
-            if (resolved) {
-              pushPathMatch(
-                resolved,
-                scanStart + relMatch.index,
-                scanStart + relMatch.index + rawMatch.length - 1,
-                relMatch[2],
-                relMatch[3],
-                relMatch[4],
-                relMatch[5],
-              );
-            }
-          }
-          relMatch = RELATIVE_FILE_PATH_REGEX.exec(scanSlice);
-        }
+        scanWrappedLocalPaths(RELATIVE_PATH_START_REGEX, ANCHORED_RELATIVE_FILE_PATH_REGEX, true);
       }
     }
   }

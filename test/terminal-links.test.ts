@@ -785,3 +785,132 @@ test("file links stay inert unless the pane runs on the wmux server's machine", 
     ["file:///etc/hosts", "file:///tmp/report.md:3", "file:///home/local/notes.md"],
   );
 });
+
+test("terminal link detection recognizes common audio file paths for the side-panel player", () => {
+  const buffer = makeBuffer([
+    { text: "Exported /tmp/sfx/click.wav ./audio/wind.ogg ~/music/theme.mp3 and sfx/win.flac", cols: 120 },
+  ], 120);
+  const links = findTerminalUrlLinks(buffer, 0, { cwd: "/home/iceparrot/game", localFiles: true });
+  assert.deepEqual(
+    links.map((m) => m.text),
+    [
+      "file:///tmp/sfx/click.wav",
+      "file:///home/iceparrot/game/audio/wind.ogg",
+      "file:///home/iceparrot/music/theme.mp3",
+      "file:///home/iceparrot/game/sfx/win.flac",
+    ],
+  );
+  for (const link of links) {
+    assert.equal(isSidePanelLinkUrl(link.text), true);
+  }
+});
+
+test("terminal link detection reassembles local file paths and URLs wrapped inside box-drawing table cells", () => {
+  const tableLines = [
+    " Context                        │ Theme & Instrumentation          │ Mastered Loop File                      │ Length / Loudness",
+    "────────────────────────────────┼──────────────────────────────────┼─────────────────────────────────────────┼────────────────────────────────",
+    " Title Screen & Clubhouse Menus │ Nostalgic springtime grand piano │ /mnt/storage/sw_projects/deckbuilding-g │ 102.5s · -15.96 LUFS (2.18 MB)",
+    "                                │ & warm chamber strings evoking   │ olf-prototype/godot/audio/music/title_c │",
+    "                                │ the CBS Masters broadcast        │ lubhouse.ogg                            │",
+    "                                │ atmosphere                       │                                         │",
+    " Meadowbrook Country Club       │ Sunlit American parkland         │ /mnt/storage/sw_projects/deckbuilding-g │ 91.3s · -15.97 LUFS (2.03 MB)",
+    "                                │ acoustic fingerstyle guitar,     │ olf-prototype/godot/audio/music/course_ │",
+    "                                │ upright bass, brushed snare,     │ meadowbrook.ogg                         │",
+    "                                │ flute & piano                    │                                         │",
+    " Red Mesa Desert Club           │ Atmospheric Sonoran Americana    │ /mnt/storage/sw_projects/deckbuilding-g │ 94.4s · -15.98 LUFS (2.01 MB)",
+    "                                │ with nylon guitar, slide/Dobro   │ olf-prototype/godot/audio/music/course_ │",
+    "                                │ bends, hand percussion & cedar   │ red_mesa.ogg                            │",
+    "                                │ flute                            │                                         │",
+    " Royal Dunmore Links            │ Scottish/Irish coastal Celtic    │ /mnt/storage/sw_projects/deckbuilding-g │ 90.6s · -15.95 LUFS (1.91 MB)",
+    "                                │ chamber folk with harp           │ olf-prototype/godot/audio/music/course_ │",
+    "                                │ arpeggios, whistle, fiddle &     │ coastal_links.ogg                       │",
+    "                                │ cello                            │                                         │",
+  ];
+  const cols = Math.max(...tableLines.map((line) => line.length));
+  const buffer = makeBuffer(tableLines.map((text) => ({ text, cols })), cols);
+  const expectedByGroup: Array<[number[], string]> = [
+    [[2, 3, 4], "file:///mnt/storage/sw_projects/deckbuilding-golf-prototype/godot/audio/music/title_clubhouse.ogg"],
+    [[6, 7, 8], "file:///mnt/storage/sw_projects/deckbuilding-golf-prototype/godot/audio/music/course_meadowbrook.ogg"],
+    [[10, 11, 12], "file:///mnt/storage/sw_projects/deckbuilding-golf-prototype/godot/audio/music/course_red_mesa.ogg"],
+    [[14, 15, 16], "file:///mnt/storage/sw_projects/deckbuilding-golf-prototype/godot/audio/music/course_coastal_links.ogg"],
+  ];
+
+  // Header & horizontal rule rows contain no links.
+  assert.deepEqual(findTerminalUrlLinks(buffer, 0, { localFiles: true }), []);
+  assert.deepEqual(findTerminalUrlLinks(buffer, 1, { localFiles: true }), []);
+
+  for (const [rows, expectedUrl] of expectedByGroup) {
+    for (const row of rows) {
+      const matches = findTerminalUrlLinks(buffer, row, { localFiles: true });
+      assert.equal(matches.length, 1, `row ${row} should resolve one table-cell link`);
+      assert.equal(matches[0]!.text, expectedUrl);
+      assert.equal(matches[0]!.range.start.y, row);
+      assert.equal(matches[0]!.range.end.y, row);
+      // Range must stay strictly inside column 3 between the two │ borders (cols 67..109).
+      assert.ok(matches[0]!.range.start.x > 67, `row ${row} link must start after left │`);
+      assert.ok(matches[0]!.range.end.x < 109, `row ${row} link must end before right │`);
+    }
+  }
+  // Separator rows where column 3 is blank produce no links.
+  for (const blankCellRow of [5, 9, 13, 17]) {
+    assert.deepEqual(findTerminalUrlLinks(buffer, blankCellRow, { localFiles: true }), []);
+  }
+});
+
+test("terminal link detection keeps adjacent packed table rows separate and supports wrapped URLs and soft-wrapped paths", () => {
+  const packedLines = [
+    " A │ /mnt/storage/audio/one_track_padded_ │ 10s",
+    "   │ exact_width_match_12345678901234.ogg │",
+    " B │ /mnt/storage/audio/second_track_name │ 12s",
+    "   │ _continued_cleanly.wav               │",
+    " C │ https://haswell.tailac3d8.ts.net:744 │ web",
+    "   │ 7/cad-doc-12345?token=abcdef123456   │",
+  ];
+  const cols = Math.max(...packedLines.map((line) => line.length));
+  const packedBuf = makeBuffer(packedLines.map((text) => ({ text, cols })), cols);
+
+  assert.equal(
+    findTerminalUrlLinks(packedBuf, 0, { localFiles: true })[0]?.text,
+    "file:///mnt/storage/audio/one_track_padded_exact_width_match_12345678901234.ogg",
+  );
+  assert.equal(
+    findTerminalUrlLinks(packedBuf, 1, { localFiles: true })[0]?.text,
+    "file:///mnt/storage/audio/one_track_padded_exact_width_match_12345678901234.ogg",
+  );
+  assert.equal(
+    findTerminalUrlLinks(packedBuf, 2, { localFiles: true })[0]?.text,
+    "file:///mnt/storage/audio/second_track_name_continued_cleanly.wav",
+  );
+  assert.equal(
+    findTerminalUrlLinks(packedBuf, 3, { localFiles: true })[0]?.text,
+    "file:///mnt/storage/audio/second_track_name_continued_cleanly.wav",
+  );
+  assert.equal(
+    findTerminalUrlLinks(packedBuf, 4, { localFiles: true })[0]?.text,
+    "https://haswell.tailac3d8.ts.net:7447/cad-doc-12345?token=abcdef123456",
+  );
+  assert.equal(
+    findTerminalUrlLinks(packedBuf, 5, { localFiles: true })[0]?.text,
+    "https://haswell.tailac3d8.ts.net:7447/cad-doc-12345?token=abcdef123456",
+  );
+
+  // Soft-wrapped standalone local file path outside a table.
+  const wrappedPathBuf = makeBuffer(
+    [
+      { text: "Track: /mnt/storage/sw_projects/deckbuilding-golf-prototype/godot/audio/", cols: 72 },
+      { text: "music/title_clubhouse.ogg ready", isWrapped: true, cols: 72 },
+    ],
+    72,
+  );
+  const softMatches0 = findTerminalUrlLinks(wrappedPathBuf, 0, { localFiles: true });
+  const softMatches1 = findTerminalUrlLinks(wrappedPathBuf, 1, { localFiles: true });
+  assert.equal(
+    softMatches0[0]?.text,
+    "file:///mnt/storage/sw_projects/deckbuilding-golf-prototype/godot/audio/music/title_clubhouse.ogg",
+  );
+  assert.equal(softMatches1[0]?.text, softMatches0[0]?.text);
+  assert.deepEqual(softMatches0[0]?.range, {
+    start: { x: 7, y: 0 },
+    end: { x: 24, y: 1 },
+  });
+});

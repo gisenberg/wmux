@@ -11,6 +11,7 @@ import {
 const MAX_TEXT_PREVIEW_BYTES = 2 * 1024 * 1024;
 const MAX_IMAGE_PREVIEW_BYTES = 20 * 1024 * 1024;
 const MAX_PDF_PREVIEW_BYTES = 50 * 1024 * 1024;
+const MAX_AUDIO_PREVIEW_BYTES = 100 * 1024 * 1024;
 const BINARY_SNIFF_BYTES = 8 * 1024;
 
 const IMAGE_MIME_BY_EXT: Record<string, string> = {
@@ -23,6 +24,21 @@ const IMAGE_MIME_BY_EXT: Record<string, string> = {
   ".bmp": "image/bmp",
   ".ico": "image/x-icon",
   ".svg": "image/svg+xml",
+};
+
+const AUDIO_MIME_BY_EXT: Record<string, string> = {
+  ".wav": "audio/wav",
+  ".wave": "audio/wav",
+  ".ogg": "audio/ogg",
+  ".oga": "audio/ogg",
+  ".opus": "audio/opus",
+  ".mp3": "audio/mpeg",
+  ".flac": "audio/flac",
+  ".m4a": "audio/mp4",
+  ".aac": "audio/aac",
+  ".weba": "audio/webm",
+  ".aif": "audio/aiff",
+  ".aiff": "audio/aiff",
 };
 
 const MARKDOWN_EXTS = new Set([".md", ".markdown", ".mdx"]);
@@ -150,6 +166,26 @@ export const filePreviewRoutes: readonly ApiRoute[] = [
         );
         return;
       }
+      const audioMime = AUDIO_MIME_BY_EXT[file.ext];
+      if (audioMime) {
+        if (file.stat.size > MAX_AUDIO_PREVIEW_BYTES) {
+          throw new HttpError(413, "file_too_large");
+        }
+        sendJson(
+          200,
+          {
+            kind: "audio",
+            path: file.requestedPath,
+            realPath: file.realPath,
+            name: file.name,
+            ext: file.ext,
+            bytes: file.stat.size,
+            mimeType: audioMime,
+          },
+          { "cache-control": "no-store", "x-content-type-options": "nosniff" },
+        );
+        return;
+      }
 
       const { buffer, truncated } = await readBoundedBytes(file.realPath, MAX_TEXT_PREVIEW_BYTES);
       if (looksBinary(buffer)) {
@@ -206,6 +242,13 @@ export const filePreviewRoutes: readonly ApiRoute[] = [
       if (!mimeType && file.ext === ".pdf") {
         mimeType = "application/pdf";
         maxBytes = MAX_PDF_PREVIEW_BYTES;
+      }
+      if (!mimeType) {
+        const audioMime = AUDIO_MIME_BY_EXT[file.ext];
+        if (audioMime) {
+          mimeType = audioMime;
+          maxBytes = MAX_AUDIO_PREVIEW_BYTES;
+        }
       }
       if (!mimeType) {
         throw new HttpError(415, "unsupported_preview_media_type");
