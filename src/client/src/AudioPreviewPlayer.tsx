@@ -18,10 +18,11 @@ import {
   VolumeX,
 } from "lucide-react";
 import {
+  WAVEFORM_DECODE_SAMPLE_RATE,
+  canDecodeWaveform,
   computeWaveformPeaks,
   formatAudioTime,
   formatChannelLayout,
-  formatSampleRate,
   nextPlaybackRate,
 } from "./audio-preview";
 
@@ -37,7 +38,6 @@ export interface AudioPreviewPlayerProps {
 
 interface DecodedAudioInfo {
   peaks: number[];
-  sampleRate: number;
   channels: number;
   duration: number;
 }
@@ -79,22 +79,25 @@ export const AudioPreviewPlayer = memo(function AudioPreviewPlayer({
     setDecoded(null);
   }, [src]);
 
-  // Decode audio blob for waveform peaks & sample-rate/channel metadata.
+  // Decode a bounded, low-rate copy of the audio for waveform peaks and the
+  // channel layout. Wait for the media element's duration so long files are
+  // skipped before decoding instead of expanding to gigabytes of PCM.
+  const waveformDecodable = canDecodeWaveform(duration);
   useEffect(() => {
-    if (!blob) return;
-    const AudioCtx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
+    if (!blob || !waveformDecodable) return;
+    const OfflineCtx =
+      window.OfflineAudioContext ||
+      (window as unknown as { webkitOfflineAudioContext?: typeof OfflineAudioContext }).webkitOfflineAudioContext;
+    if (!OfflineCtx) return;
 
     let cancelled = false;
-    let ctx: AudioContext | null = null;
     const decode = async () => {
       try {
         const buffer = await blob.arrayBuffer();
         if (cancelled) return;
-        ctx = new AudioCtx();
-        const audioBuffer = await ctx.decodeAudioData(buffer.slice(0));
+        const ctx = new OfflineCtx(1, 1, WAVEFORM_DECODE_SAMPLE_RATE);
+        // decodeAudioData detaches the buffer; it is not reused afterward.
+        const audioBuffer = await ctx.decodeAudioData(buffer);
         if (cancelled) return;
         const channels: Float32Array[] = [];
         for (let c = 0; c < audioBuffer.numberOfChannels; c += 1) {
@@ -103,27 +106,19 @@ export const AudioPreviewPlayer = memo(function AudioPreviewPlayer({
         const peaks = computeWaveformPeaks(channels, WAVEFORM_BUCKETS);
         setDecoded({
           peaks,
-          sampleRate: audioBuffer.sampleRate,
           channels: audioBuffer.numberOfChannels,
           duration: audioBuffer.duration,
         });
         setDuration((current) => (current > 0 ? current : audioBuffer.duration));
       } catch {
         // Non-fatal: some formats play in <audio> even if Web Audio cannot decode them.
-      } finally {
-        if (ctx) {
-          void ctx.close().catch(() => undefined);
-        }
       }
     };
     void decode();
     return () => {
       cancelled = true;
-      if (ctx) {
-        void ctx.close().catch(() => undefined);
-      }
     };
-  }, [blob]);
+  }, [blob, waveformDecodable]);
 
   // Observe waveform container width for crisp HiDPI canvas sizing.
   useEffect(() => {
@@ -336,7 +331,6 @@ export const AudioPreviewPlayer = memo(function AudioPreviewPlayer({
   };
 
   const formatLabel = (ext ? ext.replace(/^\./, "") : mimeType.split("/")[1] || "audio").toUpperCase();
-  const sampleRateLabel = decoded ? formatSampleRate(decoded.sampleRate) : "";
   const channelLabel = decoded ? formatChannelLayout(decoded.channels) : "";
 
   return (
@@ -393,9 +387,6 @@ export const AudioPreviewPlayer = memo(function AudioPreviewPlayer({
             <div className="preview-audio-badges">
               <span className="preview-audio-badge">{formatLabel}</span>
               <span className="preview-audio-badge">{bytesLabel}</span>
-              {sampleRateLabel ? (
-                <span className="preview-audio-badge">{sampleRateLabel}</span>
-              ) : null}
               {channelLabel ? (
                 <span className="preview-audio-badge">{channelLabel}</span>
               ) : null}
