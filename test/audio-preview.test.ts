@@ -2,10 +2,13 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   AUDIO_PLAYBACK_RATES,
+  MAX_WAVEFORM_DECODE_BYTES,
+  WAVEFORM_DECODE_SAMPLE_RATE,
+  canDecodeWaveform,
   computeWaveformPeaks,
+  estimateWaveformDecodeBytes,
   formatAudioTime,
   formatChannelLayout,
-  formatSampleRate,
   nextPlaybackRate,
 } from "../src/client/src/audio-preview.js";
 
@@ -18,13 +21,7 @@ test("formatAudioTime handles seconds, tenths for short clips, hours, and invali
   assert.equal(formatAudioTime(3725), "1:02:05");
 });
 
-test("formatSampleRate, formatChannelLayout, and nextPlaybackRate format audio metadata", () => {
-  assert.equal(formatSampleRate(44100), "44.1 kHz");
-  assert.equal(formatSampleRate(48000), "48 kHz");
-  assert.equal(formatSampleRate(22050), "22.05 kHz");
-  assert.equal(formatSampleRate(800), "800 Hz");
-  assert.equal(formatSampleRate(0), "");
-
+test("formatChannelLayout and nextPlaybackRate format audio metadata", () => {
   assert.equal(formatChannelLayout(1), "Mono");
   assert.equal(formatChannelLayout(2), "Stereo");
   assert.equal(formatChannelLayout(6), "5.1");
@@ -46,4 +43,24 @@ test("computeWaveformPeaks normalizes multi-channel peaks and handles silence", 
   const peaks = computeWaveformPeaks([left, right], 4);
   assert.equal(peaks.length, 4);
   assert.deepEqual(peaks, [0.5, 1, 1, 0.5]);
+});
+
+test("waveform decoding is bounded by the low-rate PCM budget", () => {
+  // One minute of stereo at the waveform rate is 60 * 8000 * 2 * 4 bytes.
+  assert.equal(estimateWaveformDecodeBytes(60), 60 * WAVEFORM_DECODE_SAMPLE_RATE * 2 * 4);
+  assert.equal(estimateWaveformDecodeBytes(60, 1), 60 * WAVEFORM_DECODE_SAMPLE_RATE * 4);
+
+  assert.equal(canDecodeWaveform(3 * 60), true);
+  assert.equal(canDecodeWaveform(30 * 60), true);
+  // A 100-minute file, roughly the 100 MiB preview limit at 128 kbps, is skipped.
+  assert.equal(canDecodeWaveform(100 * 60), false);
+
+  const limitSeconds = MAX_WAVEFORM_DECODE_BYTES / (WAVEFORM_DECODE_SAMPLE_RATE * 2 * 4);
+  assert.equal(canDecodeWaveform(limitSeconds), true);
+  assert.equal(canDecodeWaveform(limitSeconds + 1), false);
+
+  // Unknown duration (metadata not loaded yet, or a live stream) never decodes.
+  assert.equal(canDecodeWaveform(0), false);
+  assert.equal(canDecodeWaveform(Number.NaN), false);
+  assert.equal(canDecodeWaveform(Number.POSITIVE_INFINITY), false);
 });

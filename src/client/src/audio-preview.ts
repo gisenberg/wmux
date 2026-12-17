@@ -18,15 +18,26 @@ export const formatAudioTime = (seconds: number, showTenths = false): string => 
   return showTenths ? `${minutes}:${secStr}.${tenths}` : `${minutes}:${secStr}`;
 };
 
-export const formatSampleRate = (sampleRateHz: number): string => {
-  if (!Number.isFinite(sampleRateHz) || sampleRateHz <= 0) return "";
-  if (sampleRateHz >= 1000) {
-    const khz = sampleRateHz / 1000;
-    const rounded = Number(khz.toFixed(2));
-    return `${rounded} kHz`;
-  }
-  return `${Math.round(sampleRateHz)} Hz`;
-};
+// Waveform peaks only need a coarse envelope, so decode at a low fixed rate:
+// Web Audio resamples decoded PCM to the context rate, which bounds memory
+// independently of the file's own sample rate.
+export const WAVEFORM_DECODE_SAMPLE_RATE = 8_000;
+// Decoded PCM is Float32 per channel. Compressed files up to the 100 MiB
+// preview limit can expand to gigabytes, so skip the waveform past this budget
+// and fall back to the plain seek slider.
+export const MAX_WAVEFORM_DECODE_BYTES = 128 * 1024 * 1024;
+const ASSUMED_WAVEFORM_CHANNELS = 2;
+
+export const estimateWaveformDecodeBytes = (
+  durationSeconds: number,
+  channels: number = ASSUMED_WAVEFORM_CHANNELS,
+  sampleRateHz: number = WAVEFORM_DECODE_SAMPLE_RATE,
+): number => Math.ceil(durationSeconds * sampleRateHz) * Math.max(1, channels) * Float32Array.BYTES_PER_ELEMENT;
+
+export const canDecodeWaveform = (durationSeconds: number): boolean =>
+  Number.isFinite(durationSeconds)
+  && durationSeconds > 0
+  && estimateWaveformDecodeBytes(durationSeconds) <= MAX_WAVEFORM_DECODE_BYTES;
 
 export const formatChannelLayout = (channels: number): string => {
   if (!Number.isFinite(channels) || channels <= 0) return "";

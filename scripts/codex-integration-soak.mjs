@@ -168,7 +168,11 @@ const main = async () => {
     const reportMetrics = { ...metric, catalogIds: undefined, catalogDuplicateTitleIds: undefined, notificationEvidence: { count: metric.notificationCount, digest: metric.notificationDigest, recentIds: metric.notificationRecentIds, recentDuplicates: metric.notificationRecentDuplicates } };
     const report = { schemaVersion: 1, kind: "wmux_codex_catalog_association_isolated_soak", startedAt: new Date(startedAt).toISOString(), endedAt: new Date().toISOString(), requestedSeconds: options.seconds, wallDurationMs, sourceMode: options.sourceModules, cadenceMs, reloadEveryMs, qualification: actual ? (passed ? "accepted" : "failed") : "engineering_only_not_24h", accepted: actual && passed, assertions: assertions.map(([name, passed]) => ({ name, passed })), metrics: reportMetrics, limits: LIMITS, fixture: "synthetic manual display bindings + two private Unix-socket fixture endpoints; no native task, CLI, service, HOME, or production configuration was accessed" };
     fs.writeFileSync(reportPath, `${JSON.stringify(report, null, 2)}\n`, { mode: 0o600, flag: "wx" }); event({ type: "finish", accepted: report.accepted });
-    if (!passed) process.exitCode = 1;
+    if (!passed) {
+      const failed = assertions.filter(([, pass]) => !pass).map(([name]) => name);
+      process.stderr.write(`codex integration soak assertions failed: ${failed.join("; ")}\n${JSON.stringify(reportMetrics)}\n`);
+      process.exitCode = 1;
+    }
   } finally { await Promise.all(endpoints.map(close)); fs.closeSync(eventFd); fs.rmSync(fixture, { recursive: true, force: true }); }
 };
 main().catch(error => { process.stderr.write(`codex integration soak failed: ${error.stack || error}\n`); process.exitCode = 1; });
