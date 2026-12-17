@@ -10,6 +10,7 @@ import type {
   MachineKind,
   MachinePlatform,
   MachineStreamConfig,
+  ScopedCredentialMetadata,
   SessionBackend,
   SplitDirection,
   WorkspaceReorderPosition,
@@ -174,12 +175,7 @@ export interface BrowserSessionMetadata {
   address: string;
 }
 
-export interface ScopedCredentialMetadata {
-  kind: "automation" | "helper";
-  issuedAt: number;
-  expiresAt: number;
-  rotatable: boolean;
-}
+export type { ScopedCredentialMetadata };
 
 export const api = {
   bootstrap: () => json<BootstrapPayload>("/api/bootstrap"),

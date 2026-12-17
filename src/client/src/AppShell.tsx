@@ -11,7 +11,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
 } from "react";
-import { GripVertical, PanelLeftClose, PanelLeftOpen, X } from "lucide-react";
+import { AlertTriangle, GripVertical, PanelLeftClose, PanelLeftOpen, X } from "lucide-react";
 import { api, modalSettingsUpdate, UnauthorizedError, WorkspaceReorderConflictError } from "./api";
 import { DiagnosticsModal } from "./DiagnosticsModal";
 import { CodexTasksModal } from "./CodexTasksModal";
@@ -26,6 +26,7 @@ import { CommandPalette, type PaletteCommand } from "./CommandPalette";
 import { TitleRenameDialog } from "./TitleRenameDialog";
 import { displayTitle } from "../../shared/title";
 import { SettingsModal, cleanAlias, defaultSettings } from "./SettingsModal";
+import { evaluateScopedCredentialWarnings } from "./scoped-credential-warnings";
 import { MachineManagerModal } from "./MachineManagerModal";
 import { ColorSchemeProvider } from "./color-scheme-context";
 import { colorSchemeById, colorSchemeCssVariables } from "./color-schemes";
@@ -214,6 +215,20 @@ export function AppShell() {
     window.history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
   }, []);
   const [newMachineId, setNewMachineId] = useState(() => loadMachineTargetId(window.localStorage));
+  const [credentialClockMs, setCredentialClockMs] = useState(() => Date.now());
+  const [dismissedCredentialWarningSig, setDismissedCredentialWarningSig] = useState("");
+  useEffect(() => {
+    const timer = window.setInterval(() => setCredentialClockMs(Date.now()), 5 * 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
+  const scopedCredentialWarning = useMemo(
+    () => evaluateScopedCredentialWarnings(state?.scopedCredentials, credentialClockMs),
+    [state?.scopedCredentials, credentialClockMs],
+  );
+  const showScopedCredentialBanner = Boolean(
+    scopedCredentialWarning.level
+    && scopedCredentialWarning.signature !== dismissedCredentialWarningSig,
+  );
   const [bootComplete, setBootComplete] = useState(false);
   const { toasts, pushToast, dismissToast } = useToasts();
   const [clipboardState, setClipboardState] = useState<ClipboardHandoffState>({ item: null, status: "idle" });
@@ -2511,6 +2526,40 @@ export function AppShell() {
             onMarkRead={markWorkspaceRead}
           />
         ) : null}
+        {showScopedCredentialBanner ? (
+          <div
+            className={`scoped-credential-banner is-${scopedCredentialWarning.level}`}
+            role={scopedCredentialWarning.level === "warning" ? "status" : "alert"}
+          >
+            <AlertTriangle size={14} className="scoped-credential-banner-icon" aria-hidden="true" />
+            <div className="scoped-credential-banner-copy">
+              <strong className="scoped-credential-banner-headline">
+                {scopedCredentialWarning.headline}
+              </strong>
+              <span className="scoped-credential-banner-detail">
+                {scopedCredentialWarning.detail}
+              </span>
+            </div>
+            <div className="scoped-credential-banner-actions">
+              <button
+                type="button"
+                className="scoped-credential-banner-action"
+                onClick={openSettings}
+              >
+                Open Settings
+              </button>
+              <button
+                type="button"
+                className="scoped-credential-banner-dismiss"
+                aria-label="Dismiss credential warning"
+                title="Dismiss"
+                onClick={() => setDismissedCredentialWarningSig(scopedCredentialWarning.signature)}
+              >
+                <X size={13} aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+        ) : null}
         {!showMobileModeBar && activeAgentInputRequests.length > 0 ? (
           <AgentInputRequestShelf
             requests={activeAgentInputRequests}
@@ -2699,6 +2748,7 @@ export function AppShell() {
           keybindings={keybindings}
           appleKeybindings={appleKeybindings}
           defaults={settingsDefaults}
+          bootstrapScopedCredentials={state?.scopedCredentials}
           onPreview={setPreviewSettings}
           onSave={updateSettings}
           onCancel={cancelSettings}

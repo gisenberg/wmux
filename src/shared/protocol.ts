@@ -495,6 +495,15 @@ export const DEFAULT_TERMINAL_FONT_FAMILY =
 export const MIN_TERMINAL_FONT_SIZE = 10;
 export const MAX_TERMINAL_FONT_SIZE = 24;
 
+export type ScopedCredentialKind = "automation" | "helper";
+
+export interface ScopedCredentialMetadata {
+  kind: ScopedCredentialKind;
+  issuedAt: number;
+  expiresAt: number;
+  rotatable: boolean;
+}
+
 export interface BootstrapPayload {
   eventRevision: number;
   revision: number;
@@ -515,6 +524,7 @@ export interface BootstrapPayload {
   settingsDefaults: WmuxSettings;
   streams: StreamStatus[];
   agentInputRequests: AgentInputRequest[];
+  scopedCredentials?: ScopedCredentialMetadata[];
 }
 
 export interface EventCollectionDelta<T> {

@@ -32,6 +32,10 @@ import type {
   BrowserSessionMetadata,
   ScopedCredentialMetadata,
 } from "./api";
+import {
+  classifyScopedCredentialExpiry,
+  formatScopedCredentialExpiryDetail,
+} from "./scoped-credential-warnings";
 
 interface OpenTuiSettingsModalProps {
   machines: MachineStatus[];
@@ -43,6 +47,7 @@ interface OpenTuiSettingsModalProps {
   browserSessions: BrowserSessionMetadata[];
   currentSessionId?: string;
   scopedCredentials: ScopedCredentialMetadata[];
+  canRotateScopedCredentials?: boolean;
   securityAvailable: boolean;
   securityLoading: boolean;
   securityError: string;
@@ -187,6 +192,7 @@ export function OpenTuiSettingsModal({
   browserSessions,
   currentSessionId,
   scopedCredentials,
+  canRotateScopedCredentials = true,
   securityAvailable,
   securityLoading,
   securityError,
@@ -252,12 +258,14 @@ export function OpenTuiSettingsModal({
       browserSessions,
       currentSessionId,
       scopedCredentials,
+      canRotateScopedCredentials,
       securityAvailable,
       securityLoading,
       securityError,
     ),
     [
       browserSessions,
+      canRotateScopedCredentials,
       currentSessionId,
       draft,
       machines,
@@ -806,6 +814,7 @@ const buildLayout = (
   browserSessions: BrowserSessionMetadata[],
   currentSessionId: string | undefined,
   scopedCredentials: ScopedCredentialMetadata[],
+  canRotateScopedCredentials: boolean,
   securityAvailable: boolean,
   securityLoading: boolean,
   securityError: string,
@@ -907,13 +916,25 @@ const buildLayout = (
       });
     }
     for (const credential of scopedCredentials) {
+      const expiryState = classifyScopedCredentialExpiry(credential);
+      const statusLabel = expiryState === "expired"
+        ? `${credential.kind} (expired)`
+        : expiryState === "critical" || expiryState === "warning"
+          ? `${credential.kind} (expiring)`
+          : credential.kind;
+      const canRotate = credential.rotatable && canRotateScopedCredentials;
       push({
         kind: "audit-row",
-        id: credential.rotatable ? `rotate:${credential.kind}` : undefined,
-        status: credential.kind,
+        id: canRotate ? `rotate:${credential.kind}` : undefined,
+        status: statusLabel,
         meta: `issued ${formatTimestamp(credential.issuedAt)}`,
-        detail: `expires ${formatTimestamp(credential.expiresAt)}${credential.rotatable ? "" : " / environment-backed"}`,
-        actionLabel: credential.rotatable ? "rotate" : undefined,
+        detail: formatScopedCredentialExpiryDetail(
+          credential,
+          formatTimestamp(credential.expiresAt),
+          Date.now(),
+          canRotateScopedCredentials,
+        ),
+        actionLabel: canRotate ? "rotate" : undefined,
         height: 2,
       });
     }
