@@ -12,9 +12,21 @@ for (const file of selected) {
 }
 
 if (process.platform !== "win32") {
-  const child = spawn(process.execPath, ["--import", "tsx", "--test", ...selected], { stdio: "inherit" });
-  child.on("exit", (code) => { process.exitCode = code ?? 1; });
-  child.on("error", (error) => { console.error(error); process.exitCode = 1; });
+  // Keep wmux runtime files (staged pane runtimes, SSH control sockets, pasted
+  // images) from tests out of the invoking user's real runtime directory and
+  // private to this run. XDG_RUNTIME_DIR stays untouched so systemd pane
+  // scoping and `systemctl --user` tests still reach the real user manager.
+  // Root it at /tmp: SSH control socket paths must fit the Unix socket limit.
+  const runtime = fs.mkdtempSync(path.join("/tmp", "wmux-test-rt-"));
+  fs.chmodSync(runtime, 0o700);
+  const removeRuntime = () => fs.rmSync(runtime, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  const child = spawn(process.execPath, ["--import", "tsx", "--test", ...selected], {
+    stdio: "inherit",
+    // Mirror the production `$XDG_RUNTIME_DIR/wmux` layout.
+    env: { ...process.env, WMUX_RUNTIME_DIR: path.join(runtime, "wmux") },
+  });
+  child.on("exit", (code) => { removeRuntime(); process.exitCode = code ?? 1; });
+  child.on("error", (error) => { removeRuntime(); console.error(error); process.exitCode = 1; });
 } else {
   const timeoutMs = Number(process.env.WMUX_TEST_FILE_TIMEOUT_MS ?? 120000);
   if (!Number.isFinite(timeoutMs) || timeoutMs < 1000) throw new Error("Invalid WMUX_TEST_FILE_TIMEOUT_MS");

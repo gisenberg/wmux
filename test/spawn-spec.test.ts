@@ -54,9 +54,11 @@ const machines: Array<{ label: string; machine: MachineConfig }> = [
 
 const sampleSpecs = () => {
   const runtimeDir = fs.mkdtempSync(path.join(os.tmpdir(), "wmux-spawn-spec-"));
-  const touchedKeys = [...Object.keys(fixedEnv), "XDG_RUNTIME_DIR"];
+  // The snapshot pins XDG_RUNTIME_DIR, so the runner's override is cleared too.
+  const touchedKeys = [...Object.keys(fixedEnv), "XDG_RUNTIME_DIR", "WMUX_RUNTIME_DIR"];
   const saved = new Map(touchedKeys.map((key) => [key, process.env[key]]));
   Object.assign(process.env, fixedEnv, { XDG_RUNTIME_DIR: runtimeDir });
+  delete process.env.WMUX_RUNTIME_DIR;
   try {
     return machines.map(({ label, machine }) => {
       const spec = buildSpawnSpec(machine, 120, 40, extraEnv);
@@ -104,6 +106,9 @@ test("screen sessions start detached before wmux attaches a client", { skip: pro
   const runtimeDir = fs.mkdtempSync(path.join(os.tmpdir(), "wmux-screen-spawn-"));
   const previousRuntimeDir = process.env.XDG_RUNTIME_DIR;
   process.env.XDG_RUNTIME_DIR = runtimeDir;
+  // Pinning XDG_RUNTIME_DIR must not be masked by the test runner's override.
+  const previousWmuxRuntime = process.env.WMUX_RUNTIME_DIR;
+  delete process.env.WMUX_RUNTIME_DIR;
   try {
     const spec = buildSpawnSpec(
       { id: "local", name: "Local", kind: "local", sessionBackend: "screen" },
@@ -117,6 +122,7 @@ test("screen sessions start detached before wmux attaches a client", { skip: pro
   } finally {
     if (previousRuntimeDir === undefined) delete process.env.XDG_RUNTIME_DIR;
     else process.env.XDG_RUNTIME_DIR = previousRuntimeDir;
+    if (previousWmuxRuntime !== undefined) process.env.WMUX_RUNTIME_DIR = previousWmuxRuntime;
     fs.rmSync(runtimeDir, { recursive: true, force: true });
   }
 });
@@ -125,6 +131,9 @@ test("tmux sessions override unsafe user lifecycle and mouse preferences", { ski
   const runtimeDir = fs.mkdtempSync(path.join(os.tmpdir(), "wmux-tmux-spawn-"));
   const previousRuntimeDir = process.env.XDG_RUNTIME_DIR;
   process.env.XDG_RUNTIME_DIR = runtimeDir;
+  // Pinning XDG_RUNTIME_DIR must not be masked by the test runner's override.
+  const previousWmuxRuntime = process.env.WMUX_RUNTIME_DIR;
+  delete process.env.WMUX_RUNTIME_DIR;
   try {
     const spec = buildSpawnSpec(
       { id: "local", name: "Local", kind: "local", sessionBackend: "tmux" },
@@ -138,6 +147,7 @@ test("tmux sessions override unsafe user lifecycle and mouse preferences", { ski
   } finally {
     if (previousRuntimeDir === undefined) delete process.env.XDG_RUNTIME_DIR;
     else process.env.XDG_RUNTIME_DIR = previousRuntimeDir;
+    if (previousWmuxRuntime !== undefined) process.env.WMUX_RUNTIME_DIR = previousWmuxRuntime;
     fs.rmSync(runtimeDir, { recursive: true, force: true });
   }
 });

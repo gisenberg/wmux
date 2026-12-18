@@ -9,6 +9,7 @@ import { streamPathForMachine } from "./streams.js";
 import { resolveHelperUrl } from "./helper-url.js";
 import type { MachineConfig, PtySpawnSpec, SessionBackend } from "./types.js";
 import { sshControlArgs } from "./ssh-control.js";
+import { wmuxRuntimeRoot } from "./runtime-paths.js";
 import {
   buildWindowsPowerShellBootstrapUrl,
   encodePowerShellCommand,
@@ -842,10 +843,7 @@ unset -f __wmux_stage_agent_input_v1;`
 };
 
 const stageLocalRuntime = (sessionName: string, innerScript: string): string => {
-  const base = process.env.XDG_RUNTIME_DIR?.startsWith("/")
-    ? process.env.XDG_RUNTIME_DIR
-    : path.join(os.homedir(), ".wmux", "run");
-  const runtimeDir = path.join(base, "wmux", "runtimes");
+  const runtimeDir = path.join(wmuxRuntimeRoot(), "runtimes");
   preparePrivateRuntimeDirectory(runtimeDir);
   const runtimePath = path.join(runtimeDir, `${POSIX_RUNTIME_VERSION}-${sessionName}.sh`);
   // The tmux server remains in its first transient scope after an attach
@@ -871,10 +869,7 @@ const stageSshRuntime = (
   innerScript: string,
   paneId: string,
 ): string => {
-  const base = process.env.XDG_RUNTIME_DIR?.startsWith("/")
-    ? process.env.XDG_RUNTIME_DIR
-    : path.join(os.homedir(), ".wmux", "run");
-  const runtimeDir = path.join(base, "wmux", "ssh-runtimes");
+  const runtimeDir = path.join(wmuxRuntimeRoot(), "ssh-runtimes");
   preparePrivateRuntimeDirectory(runtimeDir);
 
   const stem = `${POSIX_SSH_RUNTIME_VERSION}-${sessionName}`;
@@ -930,10 +925,7 @@ const stagePowerShellSshRuntime = (
   paneId: string,
   bootstrap: string,
 ): string => {
-  const base = process.env.XDG_RUNTIME_DIR?.startsWith("/")
-    ? process.env.XDG_RUNTIME_DIR
-    : path.join(os.homedir(), ".wmux", "run");
-  const runtimeDir = path.join(base, "wmux", "powershell-ssh-runtimes");
+  const runtimeDir = path.join(wmuxRuntimeRoot(), "powershell-ssh-runtimes");
   preparePrivateRuntimeDirectory(runtimeDir);
   const stem = `v1-${durableSessionName(paneId)}`;
   const payloadPath = path.join(runtimeDir, `${stem}.payload.ps1`);

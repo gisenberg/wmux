@@ -180,6 +180,9 @@ test("control-only SSH execution cannot fall back after its master disappears", 
   const runtime = privateTempDirectory(path.join(os.tmpdir(), "wmux-paste-control-only-"));
   const previousRuntime = process.env.XDG_RUNTIME_DIR;
   process.env.XDG_RUNTIME_DIR = runtime;
+  // Pinning XDG_RUNTIME_DIR must not be masked by the test runner's override.
+  const previousWmuxRuntime = process.env.WMUX_RUNTIME_DIR;
+  delete process.env.WMUX_RUNTIME_DIR;
   const received: Buffer[] = [];
   let connections = 0;
   const trap = net.createServer((socket) => {
@@ -212,6 +215,7 @@ test("control-only SSH execution cannot fall back after its master disappears", 
     await once(trap, "close");
     if (previousRuntime === undefined) delete process.env.XDG_RUNTIME_DIR;
     else process.env.XDG_RUNTIME_DIR = previousRuntime;
+    if (previousWmuxRuntime !== undefined) process.env.WMUX_RUNTIME_DIR = previousWmuxRuntime;
     fs.rmSync(runtime, { recursive: true, force: true });
   }
 });

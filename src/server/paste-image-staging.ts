@@ -1,10 +1,10 @@
 import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import type { MachineConfig } from "./types.js";
 import { sshControlOnlyArgs, sshControlPath } from "./ssh-control.js";
+import { wmuxRuntimeRoot } from "./runtime-paths.js";
 import {
   deleteWindowsAgentPasteImage,
   shouldUseSessionAgent,
@@ -28,8 +28,8 @@ export interface StagedPasteImage extends ValidatedPasteImage {
 }
 
 export class PasteImageStageError extends Error {
-  constructor(readonly status: number, readonly code: string) {
-    super(code);
+  constructor(readonly status: number, readonly code: string, options?: { cause?: unknown }) {
+    super(code, options);
   }
 }
 
@@ -136,7 +136,9 @@ export class PasteImageStaging implements PasteImageStager {
       if (error instanceof WindowsAgentPasteImageUnsupportedError) {
         throw new PasteImageStageError(422, "paste_image_target_unsupported");
       }
-      throw new PasteImageStageError(502, "paste_image_stage_failed");
+      // The public code stays generic; keep the underlying failure for logs.
+      console.warn(`wmux: paste image staging failed for pane ${paneId}: ${formatStageError(error)}`);
+      throw new PasteImageStageError(502, "paste_image_stage_failed", { cause: error });
     } finally {
       this.inFlight.delete(paneId);
       finishInFlight();
@@ -232,12 +234,12 @@ export class PasteImageStaging implements PasteImageStager {
   }
 }
 
+const formatStageError = (error: unknown): string =>
+  error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+
 const pasteImageRoot = (): string => {
   if (process.env.WMUX_PASTE_IMAGE_DIR) return path.resolve(process.env.WMUX_PASTE_IMAGE_DIR);
-  const base = process.env.XDG_RUNTIME_DIR?.startsWith("/")
-    ? process.env.XDG_RUNTIME_DIR
-    : path.join(os.homedir(), ".wmux", "run");
-  return path.join(base, "wmux", "paste-images");
+  return path.join(wmuxRuntimeRoot(), "paste-images");
 };
 
 const publicStage = (record: StageRecord): StagedPasteImage => ({

@@ -22,6 +22,9 @@ test("SSH staging keeps registration capability in owner-only runtime payload an
   const directory = privateTempDirectory(path.join(os.tmpdir(), "wmux-input-stage-"));
   const previous = process.env.XDG_RUNTIME_DIR;
   process.env.XDG_RUNTIME_DIR = directory;
+  // Pinning XDG_RUNTIME_DIR must not be masked by the test runner's override.
+  const previousWmuxRuntime = process.env.WMUX_RUNTIME_DIR;
+  delete process.env.WMUX_RUNTIME_DIR;
   const capability = `aic_${"a".repeat(36)}.${"C".repeat(43)}`;
   try {
     const spec = buildSpawnSpec(
@@ -51,6 +54,7 @@ test("SSH staging keeps registration capability in owner-only runtime payload an
   } finally {
     if (previous === undefined) delete process.env.XDG_RUNTIME_DIR;
     else process.env.XDG_RUNTIME_DIR = previous;
+    if (previousWmuxRuntime !== undefined) process.env.WMUX_RUNTIME_DIR = previousWmuxRuntime;
     fs.rmSync(directory, { recursive: true, force: true });
   }
 });
@@ -265,6 +269,9 @@ test("local runtime staging refuses a symlinked runtime directory before writing
   const directory = privateTempDirectory(path.join(os.tmpdir(), "wmux-input-stage-link-"));
   const previous = process.env.XDG_RUNTIME_DIR;
   process.env.XDG_RUNTIME_DIR = directory;
+  // Pinning XDG_RUNTIME_DIR must not be masked by the test runner's override.
+  const previousWmuxRuntime = process.env.WMUX_RUNTIME_DIR;
+  delete process.env.WMUX_RUNTIME_DIR;
   try {
     const wmuxDirectory = path.join(directory, "wmux");
     const target = path.join(directory, "redirected");
@@ -286,6 +293,7 @@ test("local runtime staging refuses a symlinked runtime directory before writing
   } finally {
     if (previous === undefined) delete process.env.XDG_RUNTIME_DIR;
     else process.env.XDG_RUNTIME_DIR = previous;
+    if (previousWmuxRuntime !== undefined) process.env.WMUX_RUNTIME_DIR = previousWmuxRuntime;
     fs.rmSync(directory, { recursive: true, force: true });
   }
 });
