@@ -476,6 +476,50 @@ test("desktop workspace menu renames and resets only the selected workspace", as
   }
 });
 
+test("workspace menu keeps keyboard focus moved before its deferred initial focus", async ({ page, request }, testInfo) => {
+  test.skip(testInfo.project.name !== "chromium", "one desktop run covers the shared sidebar menu");
+  let workspaceId: string | undefined;
+  try {
+    const response = await request.post("/api/workspaces", { data: { machineId: "local" } });
+    expect(response.ok()).toBeTruthy();
+    const workspace = (await response.json() as { workspace: E2eWorkspace }).workspace;
+    workspaceId = workspace.id;
+    await page.goto(`/workspaces/${workspace.id}/tabs/${workspace.activeTabId}`);
+    await awaitAppShell(page);
+
+    // Move focus with ArrowDown the moment the menu mounts, before the menu's
+    // own animation-frame initial focus runs, as a fast keyboard user can.
+    await page.evaluate(() => {
+      const observer = new MutationObserver(() => {
+        const menu = document.querySelector<HTMLElement>('.sidebar-context-menu[role="menu"]');
+        if (!menu) return;
+        observer.disconnect();
+        const items = [...menu.querySelectorAll<HTMLButtonElement>("button:not(:disabled)")];
+        items[0]?.focus();
+        items[0]?.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }));
+        (window as unknown as { wmuxEarlyMenuFocus?: string | null }).wmuxEarlyMenuFocus = items[1]?.textContent ?? null;
+      });
+      observer.observe(document.body, { childList: true, subtree: true });
+    });
+    const workspaceItem = page.locator(`a[role="treeitem"][href^="/workspaces/${workspace.id}/"]`);
+    await workspaceItem.focus();
+    await workspaceItem.press("Shift+F10");
+    const actions = page.getByRole("menu", { name: `Agent actions: ${workspace.name}` });
+    await expect(actions).toBeVisible();
+    const expected = await page.evaluate(() =>
+      (window as unknown as { wmuxEarlyMenuFocus?: string | null }).wmuxEarlyMenuFocus ?? null);
+    expect(expected).toBeTruthy();
+    // Let the deferred initial-focus frame run, then confirm focus stayed put.
+    await page.evaluate(() => new Promise<void>((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    expect(await page.evaluate(() => document.activeElement?.textContent ?? null)).toBe(expected);
+    await page.keyboard.press("Escape");
+    await expect(actions).toBeHidden();
+  } finally {
+    if (workspaceId) await request.delete(`/api/workspaces/${workspaceId}`).catch(() => undefined);
+  }
+});
+
 test("automatic workspace and tab name controls clear pins independently", async ({ page, request }, testInfo) => {
   let workspaceId: string | undefined;
   try {

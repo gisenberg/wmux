@@ -322,7 +322,11 @@ export function OpenTuiSidebar({
     if (!contextMenu) return;
     const returnFocus = contextMenu.returnFocus;
     const focusFrame = window.requestAnimationFrame(() => {
-      contextMenuRef.current?.querySelector<HTMLElement>("input, button:not(:disabled)")?.focus({ preventScroll: true });
+      const menu = contextMenuRef.current;
+      // Keyboard navigation can land before this frame; keep focus the user
+      // already moved within the menu instead of snapping back to the first item.
+      if (!menu || menu.contains(document.activeElement)) return;
+      menu.querySelector<HTMLElement>("input, button:not(:disabled)")?.focus({ preventScroll: true });
     });
     const closeOnPointerDown = (event: PointerEvent) => {
       if (contextMenuRef.current?.contains(event.target as Node)) return;
