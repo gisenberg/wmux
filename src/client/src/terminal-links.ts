@@ -140,7 +140,7 @@ const COMPLETE_LOCAL_PATH_END_REGEX = new RegExp(
   `\\.(?:${LOCAL_FILE_EXT_PATTERN})${LOCAL_FILE_ANCHOR_PATTERN}$`,
   "i",
 );
-const NEW_LOCAL_PATH_ROOT_REGEX = /^(?:\/|~\/|\.\/)/;
+const NEW_LOCAL_PATH_ROOT_REGEX = /^(?:\/|~\/|\.\/|[A-Za-z0-9._@+-]+\/)/;
 const TABLE_COL_SEP_CHARS = new Set(["│", "┃", "║", "┆", "┇", "┊", "┋"]);
 const TABLE_RULE_ONLY_REGEX = /^[\s─━═┼╋╬├┤┬┴┌┐└┘╞╡╪╟╢╫│┃║┆┇┊┋]+$/;
 const URL_CONT_REGEX = /^[\w\-.~:\/?#@!$&*+,;=%()]+/;
@@ -584,18 +584,32 @@ const findTableCellLinks = (
     ): boolean => {
       if (!contText) return false;
       if (URL_SCHEME_PREFIX.test(contText)) return false;
-      if (
-        isPath &&
-        COMPLETE_LOCAL_PATH_END_REGEX.test(assembledSoFar) &&
-        NEW_LOCAL_PATH_ROOT_REGEX.test(contText)
-      ) {
-        return false;
+
+      // If this isn't column 0 and column 0 transitions from blank to non-blank,
+      // nextCell starts a new logical table row (e.g. packed Markdown tables).
+      if (curCell.leftSepCol >= 0) {
+        const curRowCells = rowCellsCache.get(curCell.row);
+        const nextRowCells = rowCellsCache.get(nextCell.row);
+        const curCol0 = curRowCells?.[0];
+        const nextCol0 = nextRowCells?.[0];
+        if (curCol0 && nextCol0 && curCol0.empty && !nextCol0.empty) {
+          return false;
+        }
       }
+
       const rightMargin = curCell.rightSepCol - 1 - curCell.contentEnd;
+      if (isPath && COMPLETE_LOCAL_PATH_END_REGEX.test(assembledSoFar)) {
+        // A path that already ends with a recognized extension continues only
+        // when its text reached the column edge, where it may have been cut
+        // mid-extension (.ts|x, .h|tml, .js|on) or before a :line/#L anchor,
+        // and the next cell does not begin a new path.
+        return rightMargin <= 2 && !NEW_LOCAL_PATH_ROOT_REGEX.test(contText);
+      }
+
       if (rightMargin <= 2) return true;
       return (
         contText.length > Math.max(0, rightMargin - 1) &&
-        (/[/.:_-]$/.test(assembledSoFar) || nextCell.contentStart === curCell.contentStart)
+        /[/:_-]$/.test(assembledSoFar)
       );
     };
 
