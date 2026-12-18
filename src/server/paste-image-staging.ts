@@ -1,10 +1,10 @@
 import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import type { MachineConfig } from "./types.js";
 import { sshControlOnlyArgs, sshControlPath } from "./ssh-control.js";
+import { wmuxRuntimeRoot } from "./runtime-paths.js";
 import {
   deleteWindowsAgentPasteImage,
   shouldUseSessionAgent,
@@ -239,10 +239,7 @@ const formatStageError = (error: unknown): string =>
 
 const pasteImageRoot = (): string => {
   if (process.env.WMUX_PASTE_IMAGE_DIR) return path.resolve(process.env.WMUX_PASTE_IMAGE_DIR);
-  const base = process.env.XDG_RUNTIME_DIR?.startsWith("/")
-    ? process.env.XDG_RUNTIME_DIR
-    : path.join(os.homedir(), ".wmux", "run");
-  return path.join(base, "wmux", "paste-images");
+  return path.join(wmuxRuntimeRoot(), "paste-images");
 };
 
 const publicStage = (record: StageRecord): StagedPasteImage => ({

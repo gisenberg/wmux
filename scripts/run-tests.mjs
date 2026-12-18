@@ -12,20 +12,19 @@ for (const file of selected) {
 }
 
 if (process.platform !== "win32") {
-  // Give the run a private XDG runtime directory so pane staging, SSH runtime
-  // files, and other per-user runtime state never land in (or race with) the
-  // invoking user's real one. Keep the user's systemd bus reachable for tests
-  // that drive `systemctl --user`, which otherwise locates it through
-  // XDG_RUNTIME_DIR.
-  const runtime = fs.mkdtempSync(path.join(os.tmpdir(), "wmux-test-runtime-"));
+  // Keep wmux runtime files (staged pane runtimes, SSH control sockets, pasted
+  // images) from tests out of the invoking user's real runtime directory and
+  // private to this run. XDG_RUNTIME_DIR stays untouched so systemd pane
+  // scoping and `systemctl --user` tests still reach the real user manager.
+  // Root it at /tmp: SSH control socket paths must fit the Unix socket limit.
+  const runtime = fs.mkdtempSync(path.join("/tmp", "wmux-test-rt-"));
   fs.chmodSync(runtime, 0o700);
-  const env = { ...process.env, XDG_RUNTIME_DIR: runtime };
-  const realRuntime = process.env.XDG_RUNTIME_DIR;
-  if (!env.DBUS_SESSION_BUS_ADDRESS && realRuntime?.startsWith("/") && fs.existsSync(path.join(realRuntime, "bus"))) {
-    env.DBUS_SESSION_BUS_ADDRESS = `unix:path=${path.join(realRuntime, "bus")}`;
-  }
   const removeRuntime = () => fs.rmSync(runtime, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-  const child = spawn(process.execPath, ["--import", "tsx", "--test", ...selected], { stdio: "inherit", env });
+  const child = spawn(process.execPath, ["--import", "tsx", "--test", ...selected], {
+    stdio: "inherit",
+    // Mirror the production `$XDG_RUNTIME_DIR/wmux` layout.
+    env: { ...process.env, WMUX_RUNTIME_DIR: path.join(runtime, "wmux") },
+  });
   child.on("exit", (code) => { removeRuntime(); process.exitCode = code ?? 1; });
   child.on("error", (error) => { removeRuntime(); console.error(error); process.exitCode = 1; });
 } else {

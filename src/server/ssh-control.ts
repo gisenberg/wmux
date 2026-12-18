@@ -1,15 +1,10 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { hostShellPath } from "./host-shell.js";
+import { wmuxRuntimeRoot } from "./runtime-paths.js";
 
-const controlRoot = (): string => {
-  const base = process.env.XDG_RUNTIME_DIR?.startsWith("/")
-    ? process.env.XDG_RUNTIME_DIR
-    : path.join(os.homedir(), ".wmux", "run");
-  return path.join(base, "wmux", "ssh-control");
-};
+const controlRoot = (): string => path.join(wmuxRuntimeRoot(), "ssh-control");
 
 export const sshControlPath = (paneId: string): string => {
   const root = controlRoot();

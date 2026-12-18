@@ -107,7 +107,8 @@ test("POSIX session agent conforms to the shared session backend contract", {
   const child = spawn(
     process.env.PYTHON ?? "python3",
     ["scripts/wmux-session-agent", "--config", configPath],
-    { cwd: process.cwd(), stdio: ["ignore", "pipe", "pipe"] },
+    // Keep the agent's session files in this test's private directory.
+    { cwd: process.cwd(), stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, XDG_RUNTIME_DIR: root } },
   );
   let stderr = "";
   child.stderr?.setEncoding("utf8");
