@@ -599,12 +599,11 @@ const findTableCellLinks = (
 
       const rightMargin = curCell.rightSepCol - 1 - curCell.contentEnd;
       if (isPath && COMPLETE_LOCAL_PATH_END_REGEX.test(assembledSoFar)) {
-        // Once a path already ends with a recognized extension, only allow an
-        // anchor continuation (:line / #L1) wrapped right at the column edge.
-        if (rightMargin > 2 || NEW_LOCAL_PATH_ROOT_REGEX.test(contText)) {
-          return false;
-        }
-        return /^[:#]/.test(contText);
+        // A path that already ends with a recognized extension continues only
+        // when its text reached the column edge, where it may have been cut
+        // mid-extension (.ts|x, .h|tml, .js|on) or before a :line/#L anchor,
+        // and the next cell does not begin a new path.
+        return rightMargin <= 2 && !NEW_LOCAL_PATH_ROOT_REGEX.test(contText);
       }
 
       if (rightMargin <= 2) return true;

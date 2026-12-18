@@ -966,3 +966,31 @@ test("terminal link detection keeps adjacent packed table rows separate and supp
     findTerminalUrlLinks(packedRelBuf, 6, relOpts).map((m) => m.text),
   );
 });
+
+test("table-cell paths wrapped mid-extension at the column edge stay whole", () => {
+  // Each path is cut exactly at the cell's right edge, where its prefix is
+  // itself a recognized extension (.ts/.tsx, .js/.json, .h/.html, .c/.cpp, .md/.mdx).
+  const cases = [
+    ["/srv/app/src/App.ts", "x", "/srv/app/src/App.tsx"],
+    ["/srv/app/package.js", "on", "/srv/app/package.json"],
+    ["/srv/app/www/index.h", "tml", "/srv/app/www/index.html"],
+    ["/srv/app/src/main.c", "pp", "/srv/app/src/main.cpp"],
+    ["/srv/app/docs/intro.md", "x", "/srv/app/docs/intro.mdx"],
+  ] as const;
+  for (const [head, tail, expected] of cases) {
+    const lines = [
+      ` 1 │ ${head} │ note`,
+      `   │ ${tail.padEnd(head.length)} │ more`,
+    ];
+    const cols = Math.max(...lines.map((line) => line.length));
+    const buf = makeBuffer(lines.map((text) => ({ text, cols })), cols);
+    const opts = { cwd: "/srv/app", localFiles: true };
+    for (const row of [0, 1]) {
+      assert.deepEqual(
+        findTerminalUrlLinks(buf, row, opts).map((m) => m.text),
+        [`file://${expected}`],
+        `${head}+${tail} on row ${row}`,
+      );
+    }
+  }
+});
