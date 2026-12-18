@@ -55,7 +55,7 @@ const main = async () => {
   const { CodexTaskCatalog } = await import(`${moduleRoot}/codex-task-catalog${extension}`);
   const { CodexTaskAssociations } = await import(`${moduleRoot}/codex-task-associations${extension}`);
   const { CodexTaskLaunches } = await import(`${moduleRoot}/codex-task-launches${extension}`);
-  const startedAt = Date.now(), deadline = startedAt + options.durationMs;
+  const startedAt = Date.now();
   const eventPath = path.join(options.out, "events.jsonl"), reportPath = path.join(options.out, "report.json");
   const eventFd = fs.openSync(eventPath, "wx", 0o600);
   const fixture = fs.mkdtempSync(path.join(os.tmpdir(), "wmux-codex-integration-soak-")); fs.chmodSync(fixture, 0o700);
@@ -128,6 +128,9 @@ const main = async () => {
     if (metric.launchCalls !== 1 || launches.list().length !== 1) throw new Error("synthetic launch idempotency failed");
     event({ type: "start", tasks: tasks.length, synthetic: true });
     await sample(); // Establish active-turn baselines before the synthetic activity cycle.
+    // Start the soak window after setup and the baseline sample, so slow setup
+    // on a loaded host cannot consume the requested activity and fault window.
+    const deadline = Date.now() + options.durationMs;
     let nextFault = Date.now() + options.faultPeriodMs, nextReload = Date.now() + reloadEveryMs, tick = 0;
     while (Date.now() < deadline) {
       for (const endpoint of ["one", "two"]) {
