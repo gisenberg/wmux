@@ -66,6 +66,7 @@ export interface OpenTuiSidebarWorkspace {
   canOutdent: boolean;
   parentId?: string;
   favorite: boolean;
+  hibernated?: boolean;
 }
 
 export interface OpenTuiSidebarMachine {
@@ -108,6 +109,8 @@ interface OpenTuiSidebarProps {
   onToggleFavoriteWorkspace?: (workspaceId: string) => void | Promise<void>;
   onRenameWorkspace?: (workspaceId: string, title: string) => void | Promise<void>;
   onUseAutomaticWorkspaceName?: (workspaceId: string) => void | Promise<void>;
+  onHibernateWorkspace?: (workspaceId: string) => void | Promise<void>;
+  onResumeWorkspace?: (workspaceId: string) => void | Promise<void>;
   allWorkspaces: Workspace[];
   groupSidebarSessionsByHost: boolean;
 }
@@ -212,6 +215,8 @@ export function OpenTuiSidebar({
   onToggleFavoriteWorkspace,
   onRenameWorkspace,
   onUseAutomaticWorkspaceName,
+  onHibernateWorkspace,
+  onResumeWorkspace,
   allWorkspaces,
   groupSidebarSessionsByHost,
 }: OpenTuiSidebarProps) {
@@ -789,6 +794,14 @@ export function OpenTuiSidebar({
             setContextMenu(null);
             void onUseAutomaticWorkspaceName(workspaceId);
           } : undefined}
+          onHibernateWorkspace={onHibernateWorkspace ? (workspaceId) => {
+            setContextMenu(null);
+            void onHibernateWorkspace(workspaceId);
+          } : undefined}
+          onResumeWorkspace={onResumeWorkspace ? (workspaceId) => {
+            setContextMenu(null);
+            void onResumeWorkspace(workspaceId);
+          } : undefined}
           onCloseWorkspace={(workspaceId) => {
             const returnFocus = contextMenu.returnFocus;
             setContextMenu(null);
@@ -816,6 +829,8 @@ function SidebarContextMenu({
   onBeginRename,
   onRenameWorkspace,
   onUseAutomaticWorkspaceName,
+  onHibernateWorkspace,
+  onResumeWorkspace,
   onCloseWorkspace,
   onCloseGroup,
 }: {
@@ -830,6 +845,8 @@ function SidebarContextMenu({
   onBeginRename: () => void;
   onRenameWorkspace: (workspaceId: string, title: string) => void;
   onUseAutomaticWorkspaceName?: (workspaceId: string) => void;
+  onHibernateWorkspace?: (workspaceId: string) => void;
+  onResumeWorkspace?: (workspaceId: string) => void;
   onCloseWorkspace: (workspaceId: string) => void;
   onCloseGroup: (machineId: string) => void;
 }) {
@@ -961,6 +978,26 @@ function SidebarContextMenu({
             <span aria-hidden="true">{workspace?.favorite ? "[☆]" : "[★]"}</span>
             {workspace?.favorite ? "Unfavorite" : "Favorite"}
           </button>
+          {workspace?.hibernated && onResumeWorkspace ? (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => onResumeWorkspace(workspace.id)}
+            >
+              <span aria-hidden="true">[W]</span>
+              Resume agy
+            </button>
+          ) : onHibernateWorkspace ? (
+            <button
+              type="button"
+              role="menuitem"
+              disabled={!workspace}
+              onClick={() => workspace && onHibernateWorkspace(workspace.id)}
+            >
+              <span aria-hidden="true">[Z]</span>
+              Hibernate agy
+            </button>
+          ) : null}
           <button
             type="button"
             role="menuitem"
@@ -1023,6 +1060,7 @@ const drawSidebarGrid = (
     stale: rgba.gold,
     updated: rgba.gold,
     waiting: rgba.gold,
+    hibernated: rgba.muted,
   };
   const inactiveAgentBackgrounds = {
     completed: rgba.black,
@@ -1032,6 +1070,7 @@ const drawSidebarGrid = (
     stale: rgba.activeSoft,
     updated: rgba.black,
     waiting: rgba.activeSoft,
+    hibernated: rgba.black,
   };
   const reachColor = (reachable: boolean): RGBA => reachable ? rgba.green : rgba.red;
   const { cols, rows } = metrics;
@@ -1357,6 +1396,7 @@ const agentStatusAbbreviation: Record<WorkspaceAgentStatus, string> = {
   completed: "C",
   failed: "F",
   updated: "U",
+  hibernated: "Z",
 };
 
 const sameSemanticRows = (left: SemanticWorkspaceRow[], right: SemanticWorkspaceRow[]): boolean =>

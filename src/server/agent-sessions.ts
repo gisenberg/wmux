@@ -256,6 +256,12 @@ export class AgentSessionService {
       if (delegationDisposition.accepted) {
         persisted.agentEvents.unshift(agentEvent);
         persisted.agentEvents = retainAgentActivity(persisted);
+        if (agent.toLowerCase() === "agy") {
+          const targetPane = target.tab.panes.find((candidate) => candidate.id === target.paneId);
+          if (targetPane?.hibernatedAgy) {
+            delete targetPane.hibernatedAgy;
+          }
+        }
       }
 
       let workspaceChanged = false;

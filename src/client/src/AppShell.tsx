@@ -151,6 +151,7 @@ import type {
   TerminalMedia,
   TerminalNotification,
   TerminalRun,
+  Workspace,
   WorkspaceReorderPosition,
   WmuxSettings,
 } from "./types";
@@ -813,10 +814,11 @@ export function AppShell() {
     const activity = new Map<string, WorkspaceActivityAggregate>();
     for (const workspace of state?.workspaces ?? []) {
       const agent = agentActivityByWorkspaceId.get(workspace.id)?.representative;
+      const baseStatus = agent ? workspaceAgentStatusClass(agent.status, agent.heartbeatActive) : undefined;
       activity.set(workspace.id, {
         unreadCount: unreadByWorkspaceId.get(workspace.id) ?? 0,
         bell: bellByWorkspaceId.has(workspace.id),
-        agentStatus: agent ? workspaceAgentStatusClass(agent.status, agent.heartbeatActive) : undefined,
+        agentStatus: effectiveWorkspaceAgentStatus(workspace, baseStatus),
       });
     }
     return activity;
@@ -875,7 +877,11 @@ export function AppShell() {
             unreadCount: treeRow.ownActivity.unreadCount,
             agentCreated: workspace.createdBy === "agent",
             agentName: latestAgentName,
-            agentStatus: latestAgent ? workspaceAgentStatusClass(latestAgent.status, latestAgent.heartbeatActive) : undefined,
+            agentStatus: effectiveWorkspaceAgentStatus(
+              workspace,
+              latestAgent ? workspaceAgentStatusClass(latestAgent.status, latestAgent.heartbeatActive) : undefined,
+            ),
+            hibernated: workspaceHasHibernatedAgy(workspace),
             agentPaneCount: agentActivity?.paneCount ?? 0,
             activeAgentPaneCount: agentActivity?.activePaneCount ?? 0,
             heartbeatAgentPaneCount: agentActivity?.heartbeatPaneCount ?? 0,
@@ -1277,16 +1283,20 @@ export function AppShell() {
       ? machineFor(displayMachines, activeWorkspace.machineId)
       : undefined;
   const mobileHeaderAgent = activePane ? latestAgentByPaneId.get(activePane.id) : undefined;
-  const mobileHeaderStatus = mobileHeaderAgent
-    ? workspaceAgentStatusClass(mobileHeaderAgent.status, mobileHeaderAgent.heartbeatActive)
-    : activePane?.status === "running"
-      ? "running"
-      : activePane?.status === "exited"
-        ? "failed"
-        : "updated";
-  const mobileHeaderStatusLabel = mobileHeaderStatus === "heartbeat"
-    ? "prime-agent heartbeat"
-    : mobileHeaderAgent?.status ?? activePane?.status ?? "idle";
+  const mobileHeaderStatus = activePane?.hibernatedAgy
+    ? "hibernated"
+    : mobileHeaderAgent
+      ? workspaceAgentStatusClass(mobileHeaderAgent.status, mobileHeaderAgent.heartbeatActive)
+      : activePane?.status === "running"
+        ? "running"
+        : activePane?.status === "exited"
+          ? "failed"
+          : "updated";
+  const mobileHeaderStatusLabel = mobileHeaderStatus === "hibernated"
+    ? "sleeping"
+    : mobileHeaderStatus === "heartbeat"
+      ? "prime-agent heartbeat"
+      : mobileHeaderAgent?.status ?? activePane?.status ?? "idle";
   const mobilePaneIndex = activeTab && activePane
     ? activeTab.panes.findIndex((candidate) => candidate.id === activePane.id)
     : -1;
@@ -1634,6 +1644,85 @@ export function AppShell() {
       pushToast("Workspace name now follows the automatic native name when available.", "info");
     },
   );
+
+  const suppressedAutoResumePaneIdsRef = useRef<Set<string>>(new Set());
+  const inFlightAutoResumeKeyRef = useRef<string | null>(null);
+
+  const hibernateWorkspace = guard(
+    (workspaceId: string) => `workspace:${workspaceId}:hibernate-agy`,
+    "Hibernating agy...",
+    async (workspaceId: string) => {
+      const workspace = store.get()?.workspaces.find((candidate) => candidate.id === workspaceId);
+      if (!workspace) return;
+      const targetTab = workspace.tabs.find((candidate) => candidate.id === workspace.activeTabId) ?? workspace.tabs[0];
+      const targetPane = targetTab?.panes.find((candidate) => candidate.id === targetTab.activePaneId) ?? targetTab?.panes[0];
+      if (!targetPane) return;
+      suppressedAutoResumePaneIdsRef.current.add(targetPane.id);
+      const response = await api.hibernatePaneAgent(targetPane.id);
+      if (response.state) await refresh(response.state);
+      if (response.hibernated) {
+        pushToast("Hibernated agy session. Click this workspace later to resume.", "info");
+      } else {
+        suppressedAutoResumePaneIdsRef.current.delete(targetPane.id);
+        pushToast(`Cannot hibernate agy: ${describeHibernateRefusal(response.reason, response.detail)}`);
+      }
+    },
+  );
+
+  const resumeWorkspace = guard(
+    (workspaceId: string) => `workspace:${workspaceId}:resume-agy`,
+    "Resuming agy...",
+    async (workspaceId: string) => {
+      const workspace = store.get()?.workspaces.find((candidate) => candidate.id === workspaceId);
+      if (!workspace) return;
+      const activeTabInWorkspace = workspace.tabs.find((candidate) => candidate.id === workspace.activeTabId) ?? workspace.tabs[0];
+      const preferredPane = activeTabInWorkspace?.panes.find((candidate) => candidate.id === activeTabInWorkspace.activePaneId);
+      const hibernatedPane = preferredPane?.hibernatedAgy
+        ? preferredPane
+        : workspace.tabs.flatMap((tab) => tab.panes).find((pane) => Boolean(pane.hibernatedAgy));
+      if (!hibernatedPane) return;
+      suppressedAutoResumePaneIdsRef.current.delete(hibernatedPane.id);
+      const response = await api.resumePaneAgent(hibernatedPane.id);
+      if (response.state) await refresh(response.state);
+      if (response.resumed) {
+        pushToast("Resuming agy session...", "info");
+      } else {
+        pushToast(`Could not resume agy: ${response.detail || response.reason || "unknown error"}`);
+      }
+    },
+  );
+
+  useEffect(() => {
+    const activeId = activePane?.id;
+    for (const suppressedId of [...suppressedAutoResumePaneIdsRef.current]) {
+      if (suppressedId !== activeId) {
+        suppressedAutoResumePaneIdsRef.current.delete(suppressedId);
+      }
+    }
+    const hibernated = activePane?.hibernatedAgy;
+    if (!activeId || !hibernated) return;
+    if (suppressedAutoResumePaneIdsRef.current.has(activeId)) return;
+    const resumeKey = `${activeId}:${hibernated.hibernatedAt}`;
+    if (inFlightAutoResumeKeyRef.current === resumeKey) return;
+    inFlightAutoResumeKeyRef.current = resumeKey;
+    void api.resumePaneAgent(activeId)
+      .then(async (response) => {
+        if (response.state) await refresh(response.state);
+        if (response.resumed && !response.alreadyRunning) {
+          pushToast("Resuming agy session...", "info");
+        } else if (!response.resumed && response.reason !== "not_hibernated" && response.reason !== "resume_in_progress") {
+          pushToast(`Could not resume agy: ${response.detail || response.reason || "unknown error"}`);
+        }
+      })
+      .catch((error) => {
+        pushToast(`Could not resume agy: ${describeActionError(error)}`);
+      })
+      .finally(() => {
+        if (inFlightAutoResumeKeyRef.current === resumeKey) {
+          inFlightAutoResumeKeyRef.current = null;
+        }
+      });
+  }, [activePane?.id, activePane?.hibernatedAgy?.hibernatedAt, pushToast, refresh]);
 
   const renameTab = guard(
     (workspaceId: string, tabId: string, _title: string) => `workspace:${workspaceId}:tab:${tabId}:rename`,
@@ -2309,6 +2398,8 @@ export function AppShell() {
           onToggleFavoriteWorkspace={toggleFavoriteWorkspace}
           onRenameWorkspace={renameWorkspace}
           onUseAutomaticWorkspaceName={useAutomaticWorkspaceName}
+          onHibernateWorkspace={hibernateWorkspace}
+          onResumeWorkspace={resumeWorkspace}
           onRequestCloseWorkspace={requestCloseWorkspace}
           onRequestCloseWorkspaceGroup={closeWorkspaceGroup}
           movesDisabled={openTuiWorkspaceTree.movesDisabled}
@@ -2934,6 +3025,40 @@ const latestRunByPane = (runs: TerminalRun[]): Map<string, TerminalRun> => {
     if (!latest.has(run.paneId)) latest.set(run.paneId, run);
   }
   return latest;
+};
+
+const workspaceHasHibernatedAgy = (workspace: Workspace): boolean =>
+  workspace.tabs.some((tab) => tab.panes.some((pane) => Boolean(pane.hibernatedAgy)));
+
+const effectiveWorkspaceAgentStatus = (
+  workspace: Workspace,
+  baseStatus: WorkspaceAgentStatus | undefined,
+): WorkspaceAgentStatus | undefined => {
+  if (
+    workspaceHasHibernatedAgy(workspace)
+    && (!baseStatus || baseStatus === "completed" || baseStatus === "updated" || baseStatus === "stale")
+  ) {
+    return "hibernated";
+  }
+  return baseStatus;
+};
+
+const describeHibernateRefusal = (reason?: string, detail?: string): string => {
+  if (detail) return detail;
+  switch (reason) {
+    case "already_hibernated": return "session is already sleeping";
+    case "non_local_machine": return "only local agy sessions can be hibernated";
+    case "no_tmux_session": return "no durable tmux session found for this pane";
+    case "no_agy_process": return "no running agy process in this pane";
+    case "agent_busy": return "agy is currently working or waiting for input";
+    case "agent_scheduled": return "agy has an active scheduled task";
+    case "active_child_pty": return "agy has a command running in a child PTY";
+    case "missing_conversation_id": return "could not verify a resumable conversation ID";
+    case "conversation_not_found": return "conversation files were not found on disk";
+    case "db_busy": return "agy still has active work or subagents";
+    case "active_background_task": return "agy has an active background task";
+    default: return reason || "session is not eligible";
+  }
 };
 
 const workspaceAgentStatusClass = (

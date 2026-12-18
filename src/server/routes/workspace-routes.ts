@@ -722,6 +722,54 @@ export const workspaceRoutes: readonly ApiRoute[] = [
     },
   },
   {
+    id: "pane-hibernate-agent",
+    method: "POST",
+    pattern: /^\/api\/panes\/([^/]+)\/hibernate-agent$/,
+    policy: routePolicy(
+      "pane-hibernate-agent",
+      "POST",
+      /^\/api\/panes\/[^/]+\/hibernate-agent$/,
+    ),
+    handler: async ({ deps, match, sendJson }) => {
+      if (!match) throw new Error("pane hibernate route matched without captures");
+      if (!deps.agyHibernation) {
+        sendJson(503, { error: "hibernation_unavailable" });
+        return;
+      }
+      const paneId = decodeURIComponent(match[1]);
+      const result = await deps.agyHibernation.hibernatePane(paneId);
+      const status = !result.hibernated && result.reason === "pane_not_found" ? 404 : 200;
+      sendJson(status, {
+        ...result,
+        state: deps.currentPayload(),
+      });
+    },
+  },
+  {
+    id: "pane-resume-agent",
+    method: "POST",
+    pattern: /^\/api\/panes\/([^/]+)\/resume-agent$/,
+    policy: routePolicy(
+      "pane-resume-agent",
+      "POST",
+      /^\/api\/panes\/[^/]+\/resume-agent$/,
+    ),
+    handler: async ({ deps, match, sendJson }) => {
+      if (!match) throw new Error("pane resume route matched without captures");
+      if (!deps.agyHibernation) {
+        sendJson(503, { error: "hibernation_unavailable" });
+        return;
+      }
+      const paneId = decodeURIComponent(match[1]);
+      const result = await deps.agyHibernation.resumePane(paneId);
+      const status = !result.resumed && result.reason === "pane_not_found" ? 404 : 200;
+      sendJson(status, {
+        ...result,
+        state: deps.currentPayload(),
+      });
+    },
+  },
+  {
     id: "pane-close",
     method: "DELETE",
     pattern: /^\/api\/tabs\/([^/]+)\/panes\/([^/]+)$/,

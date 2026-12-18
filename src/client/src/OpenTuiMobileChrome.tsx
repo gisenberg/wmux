@@ -17,7 +17,7 @@ import type { MachineVersionStatus } from "./types";
 import { useOpenTuiTheme, type OpenTuiTheme } from "./color-scheme-context";
 
 type MobileSurfaceMode = "agent" | "terminal";
-type MobileStatus = "running" | "heartbeat" | "waiting" | "stale" | "completed" | "failed" | "updated";
+type MobileStatus = "running" | "heartbeat" | "waiting" | "stale" | "completed" | "failed" | "updated" | "hibernated";
 
 interface OpenTuiMobileChromeProps {
   workspaceName: string;
@@ -169,6 +169,7 @@ const drawMobileChrome = (
     stale: rgba.gold,
     updated: rgba.muted,
     waiting: rgba.gold,
+    hibernated: rgba.muted,
   };
   const { cols, rows } = metrics;
   const grid = createGrid(cols, rows, rgba.black, rgba.text);
@@ -193,7 +194,7 @@ const drawMobileChrome = (
     ? runningFrames[model.animationTick]
     : model.status === "heartbeat"
       ? SIDEBAR_AGENT_HEARTBEAT_FRAMES[model.animationTick % SIDEBAR_AGENT_HEARTBEAT_FRAMES.length]
-      : model.status === "waiting" ? "?" : model.status === "stale" ? "!" : "●";
+      : model.status === "waiting" ? "?" : model.status === "stale" ? "!" : model.status === "hibernated" ? "☾" : "●";
   const versionColor = model.versionStatus === "current"
     ? rgba.green
     : model.versionStatus === "outdated"

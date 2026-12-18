@@ -45,6 +45,8 @@ const documentedRoutes = [
   ["tab-create", "POST", "/api/workspaces/workspace/tabs"],
   ["pane-split", "POST", "/api/tabs/tab/split"],
   ["pane-input", "POST", "/api/panes/pane/input"],
+  ["pane-hibernate-agent", "POST", "/api/panes/pane/hibernate-agent"],
+  ["pane-resume-agent", "POST", "/api/panes/pane/resume-agent"],
   ["agent-event", "POST", "/api/agent-events"],
   ["agent-session-timeline", "GET", "/api/agent-sessions/session"],
   ["agent-session-follow-up", "POST", "/api/agent-sessions/session/turns"],

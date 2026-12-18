@@ -9,7 +9,7 @@ import type {
   PersistedState,
 } from "./types.js";
 
-export const CURRENT_STATE_SCHEMA_VERSION = 10;
+export const CURRENT_STATE_SCHEMA_VERSION = 11;
 
 export class UnsupportedStateVersionError extends Error {
   constructor(readonly version: number) {
@@ -23,6 +23,12 @@ const idSchema = z.string().min(1).max(120);
 const delegationRunIdSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/);
 const timestampSchema = z.string().min(1).max(80);
 
+const hibernatedAgySchema = z.object({
+  conversationId: delegationRunIdSchema,
+  hibernatedAt: timestampSchema,
+  cwd: z.string().max(8192).optional(),
+}).strict();
+
 const paneSchema = z.object({
   id: idSchema,
   machineId: idSchema,
@@ -35,6 +41,7 @@ const paneSchema = z.object({
   cwd: z.string().max(8192).optional(),
   status: z.enum(["idle", "running", "exited"]),
   exitCode: z.number().int().nullable().optional(),
+  hibernatedAgy: hibernatedAgySchema.optional(),
   createdAt: timestampSchema,
 }).strict().transform(({ agentUrl: _legacyAgentUrl, ...pane }) => pane);
 
@@ -471,6 +478,11 @@ export const migrateV9ToV10State = (record: Record<string, unknown>): Record<str
   schemaVersion: 10,
 });
 
+const migrateV10ToV11State = (record: Record<string, unknown>): Record<string, unknown> => ({
+  ...record,
+  schemaVersion: 11,
+});
+
 export const parsePersistedState = (input: unknown): ParsedPersistedState => {
   if (!input || typeof input !== "object" || Array.isArray(input)) {
     throw new Error("state must be a JSON object");
@@ -492,6 +504,7 @@ export const parsePersistedState = (input: unknown): ParsedPersistedState => {
     && rawVersion !== 7
     && rawVersion !== 8
     && rawVersion !== 9
+    && rawVersion !== 10
     && rawVersion !== CURRENT_STATE_SCHEMA_VERSION
   ) {
     throw new Error("state schemaVersion must be a supported integer");
@@ -521,9 +534,12 @@ export const parsePersistedState = (input: unknown): ParsedPersistedState => {
   const v9Candidate = rawVersion !== undefined && rawVersion >= 9
     ? record
     : migrateV8ToV9State(v8Candidate);
-  const candidate = rawVersion === CURRENT_STATE_SCHEMA_VERSION
+  const v10Candidate = rawVersion !== undefined && rawVersion >= 10
     ? record
     : migrateV9ToV10State(v9Candidate);
+  const candidate = rawVersion === CURRENT_STATE_SCHEMA_VERSION
+    ? record
+    : migrateV10ToV11State(v10Candidate);
   const normalized = normalizeNotificationBodies(candidate);
   return {
     state: persistedStateSchema.parse(normalized.record),

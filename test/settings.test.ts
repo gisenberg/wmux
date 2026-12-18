@@ -37,6 +37,7 @@ test("legacy settings migrate while preserving normalized values", () => {
       terminalScrollMode: "batched",
       groupSidebarSessionsByHost: true,
       singleClickInternalLinks: false,
+      agyAutoHibernateHours: 0,
       machineAliases: { local: "Home" },
       collapsedWorkspaceIds: [],
       favoriteWorkspaceIds: [],
@@ -92,6 +93,7 @@ test("version 1 and version 2 settings migrate to inactive tab suspension", () =
       terminalScrollMode: "batched",
       groupSidebarSessionsByHost: true,
       singleClickInternalLinks: false,
+      agyAutoHibernateHours: 0,
       machineAliases: { local: "Home" },
       collapsedWorkspaceIds: [],
       favoriteWorkspaceIds: [],
@@ -209,5 +211,18 @@ test("version 8 settings migrate single-click internal links and preserve true",
     assert.equal(JSON.parse(fs.readFileSync(filePath, "utf8")).singleClickInternalLinks, true);
     fs.writeFileSync(filePath, JSON.stringify({ schemaVersion: CURRENT_SETTINGS_SCHEMA_VERSION, singleClickInternalLinks: "invalid" }));
     assert.equal(new SettingsStore(filePath).snapshot().singleClickInternalLinks, false);
+  });
+});
+
+test("version 9 settings migrate agyAutoHibernateHours and normalize invalid values", () => {
+  withTempSettings((filePath) => {
+    fs.writeFileSync(filePath, JSON.stringify({ schemaVersion: 9 }));
+    assert.equal(new SettingsStore(filePath).snapshot().agyAutoHibernateHours, 0);
+    const store = new SettingsStore(filePath);
+    store.update({ agyAutoHibernateHours: 4 });
+    assert.equal(store.snapshot().agyAutoHibernateHours, 4);
+    assert.equal(JSON.parse(fs.readFileSync(filePath, "utf8")).agyAutoHibernateHours, 4);
+    fs.writeFileSync(filePath, JSON.stringify({ schemaVersion: CURRENT_SETTINGS_SCHEMA_VERSION, agyAutoHibernateHours: 7 }));
+    assert.equal(new SettingsStore(filePath).snapshot().agyAutoHibernateHours, 0);
   });
 });

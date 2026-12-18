@@ -11,6 +11,7 @@ import {
   UnsupportedStateVersionError,
 } from "./state-schema.js";
 import type {
+  HibernatedAgyState,
   LayoutNode,
   MachineConfig,
   PaneState,
@@ -747,6 +748,28 @@ export class StateStore extends EventEmitter {
       }
     }
     return null;
+  }
+
+  setPaneHibernatedAgy(
+    paneId: string,
+    hibernatedAgy: HibernatedAgyState | undefined,
+  ): boolean {
+    const context = this.findPaneContext(paneId);
+    if (!context) return false;
+    if (!hibernatedAgy) {
+      if (!context.pane.hibernatedAgy) return false;
+      delete context.pane.hibernatedAgy;
+    } else {
+      context.pane.hibernatedAgy = {
+        conversationId: hibernatedAgy.conversationId,
+        hibernatedAt: hibernatedAgy.hibernatedAt,
+        ...(hibernatedAgy.cwd ? { cwd: hibernatedAgy.cwd } : {}),
+      };
+    }
+    context.workspace.updatedAt = now();
+    this.save();
+    this.flush();
+    return true;
   }
 
   createNotification(input: CreateNotificationInput): TerminalNotification {

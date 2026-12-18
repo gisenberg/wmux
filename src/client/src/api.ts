@@ -72,6 +72,7 @@ export const modalSettingsUpdate = (settings: WmuxSettings): ModalSettingsUpdate
   terminalScrollMode: settings.terminalScrollMode,
   groupSidebarSessionsByHost: settings.groupSidebarSessionsByHost,
   singleClickInternalLinks: settings.singleClickInternalLinks,
+  agyAutoHibernateHours: settings.agyAutoHibernateHours,
   machineAliases: settings.machineAliases,
 });
 
@@ -310,6 +311,7 @@ export const api = {
         terminalScrollMode: settings.terminalScrollMode,
         groupSidebarSessionsByHost: settings.groupSidebarSessionsByHost,
         singleClickInternalLinks: settings.singleClickInternalLinks,
+        agyAutoHibernateHours: settings.agyAutoHibernateHours,
         machineAliases: settings.machineAliases,
       }),
     }),
@@ -330,6 +332,23 @@ export const api = {
     }),
   closeWorkspace: (workspaceId: string) =>
     json<{ state: BootstrapPayload }>(`/api/workspaces/${workspaceId}`, { method: "DELETE" }),
+  hibernatePaneAgent: (paneId: string) =>
+    json<{
+      hibernated: boolean;
+      conversationId?: string;
+      reason?: string;
+      detail?: string;
+      state: BootstrapPayload;
+    }>(`/api/panes/${encodeURIComponent(paneId)}/hibernate-agent`, { method: "POST" }),
+  resumePaneAgent: (paneId: string) =>
+    json<{
+      resumed: boolean;
+      conversationId?: string;
+      alreadyRunning?: boolean;
+      reason?: string;
+      detail?: string;
+      state: BootstrapPayload;
+    }>(`/api/panes/${encodeURIComponent(paneId)}/resume-agent`, { method: "POST" }),
   scheduleWorkspaceClose: (workspaceId: string) =>
     json<{ scheduled: true; closeAt: string }>(
       `/api/workspaces/${workspaceId}/pending-close`,
