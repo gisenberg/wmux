@@ -28,8 +28,8 @@ export interface StagedPasteImage extends ValidatedPasteImage {
 }
 
 export class PasteImageStageError extends Error {
-  constructor(readonly status: number, readonly code: string) {
-    super(code);
+  constructor(readonly status: number, readonly code: string, options?: { cause?: unknown }) {
+    super(code, options);
   }
 }
 
@@ -136,7 +136,9 @@ export class PasteImageStaging implements PasteImageStager {
       if (error instanceof WindowsAgentPasteImageUnsupportedError) {
         throw new PasteImageStageError(422, "paste_image_target_unsupported");
       }
-      throw new PasteImageStageError(502, "paste_image_stage_failed");
+      // The public code stays generic; keep the underlying failure for logs.
+      console.warn(`wmux: paste image staging failed for pane ${paneId}: ${formatStageError(error)}`);
+      throw new PasteImageStageError(502, "paste_image_stage_failed", { cause: error });
     } finally {
       this.inFlight.delete(paneId);
       finishInFlight();
@@ -231,6 +233,9 @@ export class PasteImageStaging implements PasteImageStager {
     }
   }
 }
+
+const formatStageError = (error: unknown): string =>
+  error instanceof Error ? `${error.name}: ${error.message}` : String(error);
 
 const pasteImageRoot = (): string => {
   if (process.env.WMUX_PASTE_IMAGE_DIR) return path.resolve(process.env.WMUX_PASTE_IMAGE_DIR);

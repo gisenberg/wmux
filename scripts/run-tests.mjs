@@ -12,9 +12,22 @@ for (const file of selected) {
 }
 
 if (process.platform !== "win32") {
-  const child = spawn(process.execPath, ["--import", "tsx", "--test", ...selected], { stdio: "inherit" });
-  child.on("exit", (code) => { process.exitCode = code ?? 1; });
-  child.on("error", (error) => { console.error(error); process.exitCode = 1; });
+  // Give the run a private XDG runtime directory so pane staging, SSH runtime
+  // files, and other per-user runtime state never land in (or race with) the
+  // invoking user's real one. Keep the user's systemd bus reachable for tests
+  // that drive `systemctl --user`, which otherwise locates it through
+  // XDG_RUNTIME_DIR.
+  const runtime = fs.mkdtempSync(path.join(os.tmpdir(), "wmux-test-runtime-"));
+  fs.chmodSync(runtime, 0o700);
+  const env = { ...process.env, XDG_RUNTIME_DIR: runtime };
+  const realRuntime = process.env.XDG_RUNTIME_DIR;
+  if (!env.DBUS_SESSION_BUS_ADDRESS && realRuntime?.startsWith("/") && fs.existsSync(path.join(realRuntime, "bus"))) {
+    env.DBUS_SESSION_BUS_ADDRESS = `unix:path=${path.join(realRuntime, "bus")}`;
+  }
+  const removeRuntime = () => fs.rmSync(runtime, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  const child = spawn(process.execPath, ["--import", "tsx", "--test", ...selected], { stdio: "inherit", env });
+  child.on("exit", (code) => { removeRuntime(); process.exitCode = code ?? 1; });
+  child.on("error", (error) => { removeRuntime(); console.error(error); process.exitCode = 1; });
 } else {
   const timeoutMs = Number(process.env.WMUX_TEST_FILE_TIMEOUT_MS ?? 120000);
   if (!Number.isFinite(timeoutMs) || timeoutMs < 1000) throw new Error("Invalid WMUX_TEST_FILE_TIMEOUT_MS");
