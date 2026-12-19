@@ -23,6 +23,7 @@ const AGY_BG_TASK_START_RE = /^Created At:\s*([^\n]+)\nTool is running as a back
 const AGY_BG_TASK_DESC_RE = /^Task Description:\s*(.+)$/m;
 const AGY_BG_TASK_CANCEL_RE = /(?:^|\n)Task\s+"([^"]+)"\s+cancelled\.(?:\s*$|\n)/;
 const AGY_BG_TASK_LIST_RE = /You have\s+(\d+)\s+background task\(s\) currently running(?::\s*(\[[\s\S]*\]))?/;
+const AGY_BG_TASK_NONE_RE = /No background tasks are currently running\./;
 const AGY_BG_TASK_SENDER_RE = /\[Message\][^\n]*?\bsender=(\S+)/;
 const AGY_BG_TASK_ITER_RE = /\(iteration\s+(\d+)\)\s*(?:<\/SYSTEM_MESSAGE>\s*)?$/;
 
@@ -499,20 +500,33 @@ const defaultProcStartEpoch = (startTime?: string): number | undefined => {
   return btime + ticks / readClkTck();
 };
 
-const parseScheduleMaxIterations = (toolCalls: unknown): number | null => {
-  if (!Array.isArray(toolCalls)) return null;
+interface PendingScheduleMeta {
+  maxIterations: number | null;
+  timerCondition: string | null;
+}
+
+const parsePendingScheduleMeta = (toolCalls: unknown): PendingScheduleMeta => {
+  if (!Array.isArray(toolCalls)) return { maxIterations: null, timerCondition: null };
   for (const call of toolCalls) {
     if (!call || typeof call !== "object") continue;
     const record = call as Record<string, unknown>;
     if (record.name !== "schedule") continue;
     const args = record.args;
     if (!args || typeof args !== "object") continue;
-    const raw = (args as Record<string, unknown>).MaxIterations;
-    if (raw === undefined || raw === null) continue;
-    const parsed = Number.parseInt(String(raw).trim().replace(/^"|"$/g, ""), 10);
-    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    const argRecord = args as Record<string, unknown>;
+    let maxIterations: number | null = null;
+    if (argRecord.MaxIterations !== undefined && argRecord.MaxIterations !== null) {
+      const parsed = Number.parseInt(String(argRecord.MaxIterations).trim().replace(/^"|"$/g, ""), 10);
+      if (Number.isFinite(parsed) && parsed > 0) maxIterations = parsed;
+    }
+    let timerCondition: string | null = null;
+    if (argRecord.TimerCondition !== undefined && argRecord.TimerCondition !== null) {
+      const cleaned = String(argRecord.TimerCondition).trim().replace(/^"|"$/g, "");
+      if (cleaned && cleaned !== "never") timerCondition = cleaned;
+    }
+    return { maxIterations, timerCondition };
   }
-  return null;
+  return { maxIterations: null, timerCondition: null };
 };
 
 export const inspectAgyBackgroundTasks = (
@@ -532,9 +546,9 @@ export const inspectAgyBackgroundTasks = (
 
   const activeTasks = new Map<
     string,
-    { kind: "cron" | "timer" | "other"; maxIterations: number | null }
+    { kind: "cron" | "timer" | "other"; maxIterations: number | null; timerCondition: string | null }
   >();
-  let pendingMaxIterations: number | null = null;
+  let pendingMeta: PendingScheduleMeta = { maxIterations: null, timerCondition: null };
   const expectedPrefix = conversationId ? `${conversationId}/task-` : "";
 
   let raw = "";
@@ -563,7 +577,7 @@ export const inspectAgyBackgroundTasks = (
     }
     const stepType = entry.type;
     if (stepType === "PLANNER_RESPONSE") {
-      pendingMaxIterations = parseScheduleMaxIterations(entry.tool_calls);
+      pendingMeta = parsePendingScheduleMeta(entry.tool_calls);
       continue;
     }
     const content = entry.content;
@@ -594,9 +608,16 @@ export const inspectAgyBackgroundTasks = (
             : "other";
         activeTasks.set(taskId, {
           kind,
-          maxIterations: kind === "cron" ? pendingMaxIterations : null,
+          maxIterations: kind === "cron" ? pendingMeta.maxIterations : null,
+          timerCondition: kind === "timer" ? pendingMeta.timerCondition : null,
         });
-        if (kind === "cron") pendingMaxIterations = null;
+        if (kind === "cron" || kind === "timer") {
+          pendingMeta = { maxIterations: null, timerCondition: null };
+        }
+        continue;
+      }
+      if (AGY_BG_TASK_NONE_RE.test(content)) {
+        activeTasks.clear();
         continue;
       }
       const cancelMatch = AGY_BG_TASK_CANCEL_RE.exec(content);
@@ -630,21 +651,32 @@ export const inspectAgyBackgroundTasks = (
       }
     } else if (stepType === "SYSTEM_MESSAGE") {
       const senderMatch = AGY_BG_TASK_SENDER_RE.exec(content);
-      if (!senderMatch) continue;
-      const taskId = senderMatch[1].trim();
-      const info = activeTasks.get(taskId);
+      const senderId = senderMatch ? senderMatch[1].trim() : "";
+      // A timer with TimerCondition ("any" or a matching senderId) is cancelled
+      // automatically by agy when a matching message arrives.
+      for (const [candidateId, candidateInfo] of [...activeTasks.entries()]) {
+        if (
+          candidateInfo.kind === "timer"
+          && candidateInfo.timerCondition
+          && (candidateInfo.timerCondition === "any" || (senderId && candidateInfo.timerCondition === senderId))
+        ) {
+          activeTasks.delete(candidateId);
+        }
+      }
+      if (!senderId) continue;
+      const info = activeTasks.get(senderId);
       if (!info) continue;
       if (info.kind === "timer") {
-        activeTasks.delete(taskId);
+        activeTasks.delete(senderId);
       } else if (info.kind === "cron") {
         if (info.maxIterations !== null) {
           const iterMatch = AGY_BG_TASK_ITER_RE.exec(content);
           if (iterMatch && Number.parseInt(iterMatch[1], 10) >= info.maxIterations) {
-            activeTasks.delete(taskId);
+            activeTasks.delete(senderId);
           }
         }
       } else if (content.includes("finished with result:") || content.includes("exited with")) {
-        activeTasks.delete(taskId);
+        activeTasks.delete(senderId);
       }
     }
   }
@@ -838,12 +870,29 @@ export class AgyHibernationService {
       };
     }
 
+    const transcriptPath = observer?.transcriptPath
+      || path.join(appDataDir, "brain", conversationId, ".system_generated", "logs", "transcript.jsonl");
+
     if (dbState) {
       if (
         dbState.status !== "CASCADE_RUN_STATUS_IDLE"
         || dbState.notFullyIdle
         || dbState.hasActiveDescendant
       ) {
+        if (
+          dbState.status === "CASCADE_RUN_STATUS_IDLE"
+          && dbState.notFullyIdle
+          && !dbState.hasActiveDescendant
+        ) {
+          const bgTasks = this.inspectBackgroundTasks(transcriptPath, conversationId, procStartSec);
+          if (bgTasks.hasActiveSchedule) {
+            return {
+              eligible: false,
+              reason: "agent_scheduled",
+              detail: "agy has an active cron or timer schedule",
+            };
+          }
+        }
         return {
           eligible: false,
           reason: "db_busy",
@@ -852,24 +901,25 @@ export class AgyHibernationService {
             : `agy DB state is ${dbState.status}${dbState.notFullyIdle ? " (not fully idle)" : ""}`,
         };
       }
-    }
-
-    const transcriptPath = observer?.transcriptPath
-      || path.join(appDataDir, "brain", conversationId, ".system_generated", "logs", "transcript.jsonl");
-    const bgTasks = this.inspectBackgroundTasks(transcriptPath, conversationId, procStartSec);
-    if (bgTasks.hasActiveSchedule) {
-      return {
-        eligible: false,
-        reason: "agent_scheduled",
-        detail: "agy has an active cron or timer schedule",
-      };
-    }
-    if (bgTasks.hasActiveOther) {
-      return {
-        eligible: false,
-        reason: "active_background_task",
-        detail: "agy has an active background task",
-      };
+    } else {
+      // Only fall back to heuristic transcript scanning when conversation_summaries.db
+      // is unavailable; when the DB explicitly reports IDLE with not_fully_idle=0,
+      // all timers/crons/background tasks have already completed or been cancelled.
+      const bgTasks = this.inspectBackgroundTasks(transcriptPath, conversationId, procStartSec);
+      if (bgTasks.hasActiveSchedule) {
+        return {
+          eligible: false,
+          reason: "agent_scheduled",
+          detail: "agy has an active cron or timer schedule",
+        };
+      }
+      if (bgTasks.hasActiveOther) {
+        return {
+          eligible: false,
+          reason: "active_background_task",
+          detail: "agy has an active background task",
+        };
+      }
     }
 
     return {

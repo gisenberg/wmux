@@ -129,12 +129,29 @@ test("hibernatePane refuses busy, waiting, scheduled, child-PTY, DB-busy, and mi
     inspected = await service.inspectPane(paneId);
     assert.equal(!inspected.eligible && inspected.reason, "db_busy");
 
-    // 6. Active transcript schedule
+    // 6. Active transcript schedule when DB reports notFullyIdle=true (or DB unavailable)
     service = new AgyHibernationService(state, settings, () => localMachines, idleDeps({
+      readDbState: async () => ({
+        status: "CASCADE_RUN_STATUS_IDLE",
+        notFullyIdle: true,
+        hasActiveDescendant: false,
+      }),
       inspectBackgroundTasks: () => ({ hasActiveSchedule: true, hasActiveOther: false }),
     }));
     inspected = await service.inspectPane(paneId);
     assert.equal(!inspected.eligible && inspected.reason, "agent_scheduled");
+
+    // 6b. When DB explicitly reports fully idle (notFullyIdle=false), stale transcript timer entries do not block hibernation
+    service = new AgyHibernationService(state, settings, () => localMachines, idleDeps({
+      readDbState: async () => ({
+        status: "CASCADE_RUN_STATUS_IDLE",
+        notFullyIdle: false,
+        hasActiveDescendant: false,
+      }),
+      inspectBackgroundTasks: () => ({ hasActiveSchedule: true, hasActiveOther: false }),
+    }));
+    inspected = await service.inspectPane(paneId);
+    assert.equal(inspected.eligible, true);
 
     // 7. Missing conversation ID (fail closed)
     service = new AgyHibernationService(state, settings, () => localMachines, idleDeps({
@@ -334,6 +351,39 @@ test("inspectAgyBackgroundTasks detects active and cancelled cron schedules in t
       `${JSON.stringify({
         type: "GENERIC",
         content: `Task "${convId}/task-5" cancelled.`,
+      })}\n`,
+    );
+    assert.deepEqual(inspectAgyBackgroundTasks(transcriptPath, convId), {
+      hasActiveSchedule: false,
+      hasActiveOther: false,
+    });
+
+    // TimerCondition="any" timer is automatically cleared when a subsequent SYSTEM_MESSAGE arrives
+    fs.appendFileSync(
+      transcriptPath,
+      [
+        JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          tool_calls: [{ name: "schedule", args: { DurationSeconds: "720", TimerCondition: "\"any\"" } }],
+        }),
+        JSON.stringify({
+          type: "GENERIC",
+          status: "RUNNING",
+          step_index: 9,
+          created_at: "2026-12-18T12:10:00Z",
+          content: `Created At: 2026-12-18T12:10:00Z\nTool is running as a background task with task id: ${convId}/task-9\nTask Description: Timer: 12m, Prompt: Watchdog`,
+        }),
+      ].join("\n") + "\n",
+    );
+    assert.deepEqual(inspectAgyBackgroundTasks(transcriptPath, convId), {
+      hasActiveSchedule: true,
+      hasActiveOther: false,
+    });
+    fs.appendFileSync(
+      transcriptPath,
+      `${JSON.stringify({
+        type: "SYSTEM_MESSAGE",
+        content: "The following is a <SYSTEM_MESSAGE> swarm update.",
       })}\n`,
     );
     assert.deepEqual(inspectAgyBackgroundTasks(transcriptPath, convId), {
