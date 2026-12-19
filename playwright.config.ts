@@ -34,7 +34,7 @@ export default defineConfig({
     ...(externalStorageState ? { storageState: externalStorageState } : {}),
   },
   webServer: runtime ? {
-    command: `node --import tsx src/server/index.ts --dev --host 127.0.0.1 --port ${port}`,
+    command: `node --import tsx --import ./e2e/diag-stall.mjs src/server/index.ts --dev --host 127.0.0.1 --port ${port}`,
     url: `http://127.0.0.1:${port}/api/health`,
     reuseExistingServer: false,
     timeout: 120_000,
