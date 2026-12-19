@@ -11,10 +11,10 @@ const remember = (entry) => {
   if (recent.length > 200) recent.shift();
 };
 
-for (const name of Object.keys(fs)) {
-  if (!name.endsWith("Sync") || typeof fs[name] !== "function") continue;
+const timedNames = ["fsyncSync", "writeFileSync", "copyFileSync", "renameSync", "openSync", "closeSync", "readFileSync", "rmSync", "chmodSync"];
+for (const name of timedNames) {
   const original = fs[name];
-  fs[name] = function timedSync(...args) {
+  const timed = function timedSync(...args) {
     const started = performance.now();
     try {
       return original.apply(this, args);
@@ -28,6 +28,7 @@ for (const name of Object.keys(fs)) {
       }
     }
   };
+  fs[name] = Object.assign(timed, original);
 }
 
 syncBuiltinESMExports();
