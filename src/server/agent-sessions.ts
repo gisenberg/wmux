@@ -1,3 +1,4 @@
+import { agyEventEndsHibernation } from "./agy-hibernation.js";
 import { createId } from "./id.js";
 import {
   AgentTimelineStore,
@@ -258,7 +259,10 @@ export class AgentSessionService {
         persisted.agentEvents = retainAgentActivity(persisted);
         if (agent.toLowerCase() === "agy") {
           const targetPane = target.tab.panes.find((candidate) => candidate.id === target.paneId);
-          if (targetPane?.hibernatedAgy) {
+          if (
+            targetPane?.hibernatedAgy
+            && agyEventEndsHibernation(status, createdAt, targetPane.hibernatedAgy.hibernatedAt)
+          ) {
             delete targetPane.hibernatedAgy;
           }
         }

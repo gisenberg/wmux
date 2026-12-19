@@ -1443,15 +1443,12 @@ export function AppShell() {
   const activateWorkspaceFromChrome = (workspaceId: string, tabId: string) => {
     const workspace = store.get()?.workspaces.find((candidate) => candidate.id === workspaceId);
     if (workspace) {
-      for (const tab of workspace.tabs) {
-        for (const pane of tab.panes) {
-          suppressedAutoResumePaneIdsRef.current.delete(pane.id);
-        }
-      }
+      // Resume only on this explicit activation. A marker that merely appears
+      // (the sweeper, another browser) must never type into a pane on its own.
       const targetTab = workspace.tabs.find((candidate) => candidate.id === tabId) ?? workspace.tabs[0];
       const targetPane = targetTab?.panes.find((candidate) => candidate.id === targetTab.activePaneId) ?? targetTab?.panes[0];
-      if (targetPane?.hibernatedAgy && targetPane.id === activePaneIdRef.current) {
-        void triggerAutoResumePane(targetPane.id, targetPane.hibernatedAgy.hibernatedAt);
+      if (targetPane?.hibernatedAgy) {
+        triggerAutoResumePane(targetPane.id, targetPane.hibernatedAgy.hibernatedAt);
       }
     }
     activateWorkspaceTab(workspaceId, tabId, { focusTerminal: true });
@@ -1658,7 +1655,6 @@ export function AppShell() {
     },
   );
 
-  const suppressedAutoResumePaneIdsRef = useRef<Set<string>>(new Set());
   const inFlightAutoResumeKeyRef = useRef<string | null>(null);
 
   const triggerAutoResumePane = useCallback((paneId: string, hibernatedAt: string) => {
@@ -1670,7 +1666,7 @@ export function AppShell() {
         if (response.state) await refresh(response.state);
         if (response.resumed && !response.alreadyRunning) {
           pushToast("Resuming agy session...", "info");
-        } else if (!response.resumed && response.reason !== "not_hibernated" && response.reason !== "resume_in_progress") {
+        } else if (!response.resumed && response.reason !== "not_hibernated" && response.reason !== "resume_in_progress" && response.reason !== "hibernation_in_progress") {
           pushToast(`Could not resume agy: ${response.detail || response.reason || "unknown error"}`);
         }
       })
@@ -1693,18 +1689,11 @@ export function AppShell() {
       const targetTab = workspace.tabs.find((candidate) => candidate.id === workspace.activeTabId) ?? workspace.tabs[0];
       const targetPane = targetTab?.panes.find((candidate) => candidate.id === targetTab.activePaneId) ?? targetTab?.panes[0];
       if (!targetPane) return;
-      const isCurrentlyActivePane = targetPane.id === activePaneIdRef.current;
-      if (isCurrentlyActivePane) {
-        suppressedAutoResumePaneIdsRef.current.add(targetPane.id);
-      }
       const response = await api.hibernatePaneAgent(targetPane.id);
       if (response.state) await refresh(response.state);
       if (response.hibernated) {
         pushToast("Hibernated agy session. Click this workspace later to resume.", "info");
       } else {
-        if (isCurrentlyActivePane) {
-          suppressedAutoResumePaneIdsRef.current.delete(targetPane.id);
-        }
         pushToast(`Cannot hibernate agy: ${describeHibernateRefusal(response.reason, response.detail)}`);
       }
     },
@@ -1722,7 +1711,6 @@ export function AppShell() {
         ? preferredPane
         : workspace.tabs.flatMap((tab) => tab.panes).find((pane) => Boolean(pane.hibernatedAgy));
       if (!hibernatedPane) return;
-      suppressedAutoResumePaneIdsRef.current.delete(hibernatedPane.id);
       const response = await api.resumePaneAgent(hibernatedPane.id);
       if (response.state) await refresh(response.state);
       if (response.resumed) {
@@ -1732,19 +1720,6 @@ export function AppShell() {
       }
     },
   );
-
-  useEffect(() => {
-    const activeId = activePane?.id;
-    for (const suppressedId of [...suppressedAutoResumePaneIdsRef.current]) {
-      if (suppressedId !== activeId) {
-        suppressedAutoResumePaneIdsRef.current.delete(suppressedId);
-      }
-    }
-    const hibernated = activePane?.hibernatedAgy;
-    if (!activeId || !hibernated) return;
-    if (suppressedAutoResumePaneIdsRef.current.has(activeId)) return;
-    triggerAutoResumePane(activeId, hibernated.hibernatedAt);
-  }, [activePane?.id, activePane?.hibernatedAgy?.hibernatedAt, triggerAutoResumePane]);
 
   const renameTab = guard(
     (workspaceId: string, tabId: string, _title: string) => `workspace:${workspaceId}:tab:${tabId}:rename`,
@@ -3079,6 +3054,9 @@ const describeHibernateRefusal = (reason?: string, detail?: string): string => {
     case "conversation_not_found": return "conversation files were not found on disk";
     case "db_busy": return "agy still has active work or subagents";
     case "active_background_task": return "agy has an active background task";
+    case "db_unavailable": return "could not confirm that agy is idle";
+    case "process_changed": return "the agy process changed; try again";
+    case "resume_in_progress": return "a resume is already in progress";
     default: return reason || "session is not eligible";
   }
 };

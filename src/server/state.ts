@@ -756,8 +756,10 @@ export class StateStore extends EventEmitter {
   ): boolean {
     const context = this.findPaneContext(paneId);
     if (!context) return false;
+    const previous = context.pane.hibernatedAgy;
+    const previousUpdatedAt = context.workspace.updatedAt;
     if (!hibernatedAgy) {
-      if (!context.pane.hibernatedAgy) return false;
+      if (!previous) return false;
       delete context.pane.hibernatedAgy;
     } else {
       context.pane.hibernatedAgy = {
@@ -767,8 +769,18 @@ export class StateStore extends EventEmitter {
       };
     }
     context.workspace.updatedAt = now();
-    this.save();
-    this.flush();
+    try {
+      // The marker guards a process kill, so it must be durable before returning.
+      this.save();
+      this.flush();
+    } catch (error) {
+      if (previous) context.pane.hibernatedAgy = previous;
+      else delete context.pane.hibernatedAgy;
+      context.workspace.updatedAt = previousUpdatedAt;
+      // Publish the rollback; the debounced writer retries the dirty state.
+      this.save();
+      throw error;
+    }
     return true;
   }
 

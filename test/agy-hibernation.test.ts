@@ -5,9 +5,16 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { AgentSessionService } from "../src/server/agent-sessions.js";
+import { spawn } from "node:child_process";
 import {
   AgyHibernationService,
+  agyEventEndsHibernation,
+  defaultFindDirectAgyChild,
+  defaultIsShellForeground,
+  defaultVerifyAgyProcess,
   inspectAgyBackgroundTasks,
+  parseObserverCreatedAtMs,
+  transcriptAwaitsAgyResponse,
   type AgyHibernationDeps,
 } from "../src/server/agy-hibernation.js";
 import { createHttpServer } from "../src/server/http.js";
@@ -61,9 +68,14 @@ const idleDeps = (overrides: AgyHibernationDeps = {}): AgyHibernationDeps => ({
   hasActiveChildPtyTask: async () => false,
   readObserverState: async () => ({
     conversationId: "conv-1234-abcd",
-    createdAt: "2026-12-18T10:00:00.000Z",
+    createdAtMs: Date.parse("2026-12-18T10:00:00.000Z"),
     appDataDir: "/tmp/agy",
   }),
+  readObserverIdleState: async () => null,
+  transcriptAwaitsResponse: async () => false,
+  verifyAgyProcess: () => true,
+  getShellReadiness: async () => ({ panePid: 1000, inMode: false, alternateScreen: false }),
+  isShellForeground: () => true,
   removeObserverIdleFile: async () => {},
   conversationExistsOnDisk: () => true,
   readDbState: async () => ({
@@ -71,7 +83,7 @@ const idleDeps = (overrides: AgyHibernationDeps = {}): AgyHibernationDeps => ({
     notFullyIdle: false,
     hasActiveDescendant: false,
   }),
-  inspectBackgroundTasks: () => ({
+  inspectBackgroundTasks: async () => ({
     hasActiveSchedule: false,
     hasActiveOther: false,
   }),
@@ -136,7 +148,7 @@ test("hibernatePane refuses busy, waiting, scheduled, child-PTY, DB-busy, and mi
         notFullyIdle: true,
         hasActiveDescendant: false,
       }),
-      inspectBackgroundTasks: () => ({ hasActiveSchedule: true, hasActiveOther: false }),
+      inspectBackgroundTasks: async () => ({ hasActiveSchedule: true, hasActiveOther: false }),
     }));
     inspected = await service.inspectPane(paneId);
     assert.equal(!inspected.eligible && inspected.reason, "agent_scheduled");
@@ -148,7 +160,7 @@ test("hibernatePane refuses busy, waiting, scheduled, child-PTY, DB-busy, and mi
         notFullyIdle: false,
         hasActiveDescendant: false,
       }),
-      inspectBackgroundTasks: () => ({ hasActiveSchedule: true, hasActiveOther: false }),
+      inspectBackgroundTasks: async () => ({ hasActiveSchedule: true, hasActiveOther: false }),
     }));
     inspected = await service.inspectPane(paneId);
     assert.equal(inspected.eligible, true);
@@ -168,6 +180,32 @@ test("hibernatePane refuses busy, waiting, scheduled, child-PTY, DB-busy, and mi
     }));
     inspected = await service.inspectPane(paneId);
     assert.equal(!inspected.eligible && inspected.reason, "conversation_not_found");
+
+    // 8b. Conversation on disk but its database state unreadable (locked, no python3): fail closed
+    service = new AgyHibernationService(state, settings, () => localMachines, idleDeps({
+      readDbState: async () => null,
+    }));
+    inspected = await service.inspectPane(paneId);
+    assert.equal(!inspected.eligible && inspected.reason, "db_unavailable");
+
+    // 8c. The observer has a turn pending or a heartbeat armed
+    service = new AgyHibernationService(state, settings, () => localMachines, idleDeps({
+      readObserverIdleState: async () => ({ conversationId: "conv-1234-abcd", state: "running" }),
+    }));
+    inspected = await service.inspectPane(paneId);
+    assert.equal(!inspected.eligible && inspected.reason, "agent_busy");
+    service = new AgyHibernationService(state, settings, () => localMachines, idleDeps({
+      readObserverIdleState: async () => ({ conversationId: "conv-1234-abcd", state: "heartbeat" }),
+    }));
+    inspected = await service.inspectPane(paneId);
+    assert.equal(!inspected.eligible && inspected.reason, "agent_scheduled");
+
+    // 8d. The database briefly reports IDLE while a prompt is unanswered
+    service = new AgyHibernationService(state, settings, () => localMachines, idleDeps({
+      transcriptAwaitsResponse: async () => true,
+    }));
+    inspected = await service.inspectPane(paneId);
+    assert.equal(!inspected.eligible && inspected.reason, "agent_busy");
 
     // 9. Non-local machine
     const remoteWs = state.createWorkspace("remote");
@@ -219,7 +257,8 @@ test("inspectPane falls back to --resume cmdline when observer state is absent o
     const service = new AgyHibernationService(state, settings, () => localMachines, idleDeps({
       readObserverState: async () => ({
         conversationId: "old-conv-1111",
-        createdAt: "2026-12-17T01:00:00.000Z",
+        // The observer writes epoch seconds; parse it like the real reader does.
+        createdAtMs: parseObserverCreatedAtMs(Date.parse("2026-12-17T01:00:00.000Z") / 1000),
       }),
       findDirectAgyChild: async () => ({
         pid: 2000,
@@ -234,6 +273,18 @@ test("inspectPane falls back to --resume cmdline when observer state is absent o
     if (inspected.eligible) {
       assert.equal(inspected.conversationId, "fresh-conv-2222");
     }
+
+    // A stale observer from an earlier run must never name the conversation of a plain `agy`
+    const staleOnly = new AgyHibernationService(state, settings, () => localMachines, idleDeps({
+      readObserverState: async () => ({
+        conversationId: "old-conv-1111",
+        createdAtMs: Date.parse("2026-12-17T01:00:00.000Z"),
+      }),
+      findDirectAgyChild: async () => ({ pid: 2000, startTime: "100", cmdline: ["agy"] }),
+      procStartEpoch: () => Date.parse("2026-12-18T12:00:00.000Z") / 1000,
+    }));
+    const refused = await staleOnly.inspectPane(paneId);
+    assert.equal(!refused.eligible && refused.reason, "missing_conversation_id");
   });
 });
 
@@ -278,9 +329,161 @@ test("resumePane sends agy --resume, skips when already running, and agent event
       conversationId: "conv-resume-99",
       hibernatedAt: "2026-12-18T14:10:00.000Z",
     });
+    // Terminal events (for example SessionEnd from the stopped process) keep the marker
+    agentSessions.recordAgentEvent({ paneId, agent: "agy", status: "completed" });
+    agentSessions.recordAgentEvent({ paneId, agent: "agy", status: "interrupted" });
+    assert.equal(state.findPane(paneId)?.hibernatedAgy?.conversationId, "conv-resume-99");
     agentSessions.recordAgentEvent({ paneId, agent: "agy", status: "running" });
     assert.equal(state.findPane(paneId)?.hibernatedAgy, undefined);
   });
+});
+
+test("agyEventEndsHibernation requires an active event newer than the hibernation", () => {
+  const at = "2026-12-18T14:00:00.000Z";
+  assert.equal(agyEventEndsHibernation("running", "2026-12-18T14:00:01.000Z", at), true);
+  assert.equal(agyEventEndsHibernation("running", "2026-12-18T13:59:59.000Z", at), false);
+  assert.equal(agyEventEndsHibernation("completed", "2026-12-18T14:00:01.000Z", at), false);
+  assert.equal(agyEventEndsHibernation("running", "not-a-date", at), false);
+});
+
+test("parseObserverCreatedAtMs reads the observer's epoch seconds", () => {
+  assert.equal(parseObserverCreatedAtMs(1_766_000_000.5), 1_766_000_000_500);
+  assert.equal(parseObserverCreatedAtMs("2026-12-18T10:00:00.000Z"), Date.parse("2026-12-18T10:00:00.000Z"));
+  assert.equal(parseObserverCreatedAtMs(undefined), undefined);
+  assert.equal(parseObserverCreatedAtMs(-1), undefined);
+});
+
+test("hibernatePane never signals a process that changed or an agent that became busy", async () => {
+  await withFixture(async ({ state, settings, agentSessions, paneId }) => {
+    const signals: NodeJS.Signals[] = [];
+    let service = new AgyHibernationService(state, settings, () => localMachines, idleDeps({
+      verifyAgyProcess: () => false,
+      sendSignal: (_pid, signal) => {
+        signals.push(signal);
+        return true;
+      },
+    }));
+    assert.deepEqual(await service.hibernatePane(paneId), {
+      hibernated: false,
+      reason: "process_changed",
+      detail: "the agy process changed during inspection",
+    });
+    assert.deepEqual(signals, []);
+    assert.equal(state.findPane(paneId)?.hibernatedAgy, undefined);
+
+    // A turn that starts while inspection awaits the database cancels the kill
+    service = new AgyHibernationService(state, settings, () => localMachines, idleDeps({
+      readDbState: async () => {
+        agentSessions.recordAgentEvent({ paneId, agent: "agy", status: "running" });
+        return { status: "CASCADE_RUN_STATUS_IDLE", notFullyIdle: false, hasActiveDescendant: false };
+      },
+      sendSignal: (_pid, signal) => {
+        signals.push(signal);
+        return true;
+      },
+    }));
+    const outcome = await service.hibernatePane(paneId);
+    assert.equal(!outcome.hibernated && outcome.reason, "agent_busy");
+    assert.deepEqual(signals, []);
+    assert.equal(state.findPane(paneId)?.hibernatedAgy, undefined);
+  });
+});
+
+test("a resume during an in-flight hibernation keeps the marker and does not type", async () => {
+  await withFixture(async ({ state, settings, paneId }) => {
+    let alive = true;
+    let duringKill: unknown;
+    const typed: string[] = [];
+    const service: AgyHibernationService = new AgyHibernationService(state, settings, () => localMachines, idleDeps({
+      sendSignal: () => true,
+      isProcessAlive: () => alive,
+      sleep: async () => {
+        duringKill ??= await service.resumePane(paneId);
+        alive = false;
+      },
+      sendTmuxResume: async (_session, command) => {
+        typed.push(command);
+        return true;
+      },
+    }));
+    assert.deepEqual(await service.hibernatePane(paneId), { hibernated: true, conversationId: "conv-1234-abcd" });
+    assert.deepEqual(duringKill, { resumed: false, reason: "hibernation_in_progress" });
+    assert.deepEqual(typed, []);
+    assert.equal(state.findPane(paneId)?.hibernatedAgy?.conversationId, "conv-1234-abcd");
+  });
+});
+
+test("resumePane types only into an idle foreground shell prompt", async () => {
+  await withFixture(async ({ state, settings, paneId }) => {
+    state.setPaneHibernatedAgy(paneId, { conversationId: "conv-resume-99", hibernatedAt: "2026-12-18T14:00:00.000Z" });
+    const typed: string[] = [];
+    const cases: AgyHibernationDeps[] = [
+      { isShellForeground: () => false },
+      { getShellReadiness: async () => ({ panePid: 1000, inMode: true, alternateScreen: false }) },
+      { getShellReadiness: async () => ({ panePid: 1000, inMode: false, alternateScreen: true }) },
+      { getShellReadiness: async () => ({ panePid: 4242, inMode: false, alternateScreen: false }) },
+      { getShellReadiness: async () => null },
+    ];
+    for (const overrides of cases) {
+      const service = new AgyHibernationService(state, settings, () => localMachines, idleDeps({
+        findDirectAgyChild: async () => null,
+        sendTmuxResume: async (_session, command) => {
+          typed.push(command);
+          return true;
+        },
+        ...overrides,
+      }));
+      const result = await service.resumePane(paneId);
+      assert.equal(!result.resumed && result.reason, "shell_busy");
+    }
+    assert.deepEqual(typed, []);
+    assert.equal(state.findPane(paneId)?.hibernatedAgy?.conversationId, "conv-resume-99");
+  });
+});
+
+test("transcriptAwaitsAgyResponse reads only the transcript tail", async () => {
+  const dir = privateTempDirectory(path.join(os.tmpdir(), "wmux-agy-tail-"));
+  const transcriptPath = path.join(dir, "transcript.jsonl");
+  try {
+    const filler = `${JSON.stringify({ type: "PLANNER_RESPONSE", content: "x".repeat(1_000) })}\n`.repeat(300);
+    fs.writeFileSync(transcriptPath, `${filler}${JSON.stringify({ type: "USER_INPUT", source: "USER_EXPLICIT", content: "go" })}\n`);
+    assert.equal(await transcriptAwaitsAgyResponse(transcriptPath), true);
+    fs.appendFileSync(transcriptPath, `${JSON.stringify({ type: "PLANNER_RESPONSE", content: "done" })}\n`);
+    assert.equal(await transcriptAwaitsAgyResponse(transcriptPath), false);
+    assert.equal(await transcriptAwaitsAgyResponse(path.join(dir, "missing.jsonl")), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("real /proc checks find and re-verify only the pane's own agy process", { skip: process.platform !== "linux" }, async () => {
+  const dir = privateTempDirectory(path.join(os.tmpdir(), "wmux-agy-proc-"));
+  const agyPath = path.join(dir, "agy");
+  fs.symlinkSync(fs.realpathSync("/bin/sleep"), agyPath);
+  // The trailing command keeps sh from exec-ing agy, so sh plays the pane shell.
+  const shell = spawn("/bin/sh", ["-c", `"${agyPath}" 30; :`], { stdio: "ignore" });
+  try {
+    assert.ok(shell.pid);
+    let agy = await defaultFindDirectAgyChild(shell.pid);
+    for (let attempt = 0; !agy && attempt < 50; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      agy = await defaultFindDirectAgyChild(shell.pid);
+    }
+    assert.ok(agy, "agy child should be discovered under the pane shell");
+    assert.equal(defaultVerifyAgyProcess(agy, shell.pid), true);
+    assert.equal(defaultVerifyAgyProcess(agy, 1), false, "a different pane shell must not match");
+    assert.equal(defaultVerifyAgyProcess({ ...agy, startTime: "1" }, shell.pid), false, "a reused PID must not match");
+    // The spawned shell has no controlling terminal, so it never counts as a foreground prompt.
+    assert.equal(defaultIsShellForeground(shell.pid), false);
+    process.kill(agy.pid, "SIGKILL");
+    for (let attempt = 0; defaultVerifyAgyProcess(agy, shell.pid) && attempt < 50; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.equal(defaultVerifyAgyProcess(agy, shell.pid), false, "an exited agy must not match");
+  } finally {
+    shell.kill("SIGKILL");
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("sweepIdlePanes honors off setting, active workspace guard, and idle threshold", async () => {
@@ -325,7 +528,7 @@ test("sweepIdlePanes honors off setting, active workspace guard, and idle thresh
   });
 });
 
-test("inspectAgyBackgroundTasks detects active and cancelled cron schedules in transcript.jsonl", () => {
+test("inspectAgyBackgroundTasks detects active and cancelled cron schedules in transcript.jsonl", async () => {
   const dir = privateTempDirectory(path.join(os.tmpdir(), "wmux-agy-bg-"));
   const transcriptPath = path.join(dir, "transcript.jsonl");
   try {
@@ -340,7 +543,7 @@ test("inspectAgyBackgroundTasks detects active and cancelled cron schedules in t
       }),
     ];
     fs.writeFileSync(transcriptPath, `${lines.join("\n")}\n`);
-    assert.deepEqual(inspectAgyBackgroundTasks(transcriptPath, convId), {
+    assert.deepEqual(await inspectAgyBackgroundTasks(transcriptPath, convId), {
       hasActiveSchedule: true,
       hasActiveOther: false,
     });
@@ -353,7 +556,7 @@ test("inspectAgyBackgroundTasks detects active and cancelled cron schedules in t
         content: `Task "${convId}/task-5" cancelled.`,
       })}\n`,
     );
-    assert.deepEqual(inspectAgyBackgroundTasks(transcriptPath, convId), {
+    assert.deepEqual(await inspectAgyBackgroundTasks(transcriptPath, convId), {
       hasActiveSchedule: false,
       hasActiveOther: false,
     });
@@ -375,7 +578,7 @@ test("inspectAgyBackgroundTasks detects active and cancelled cron schedules in t
         }),
       ].join("\n") + "\n",
     );
-    assert.deepEqual(inspectAgyBackgroundTasks(transcriptPath, convId), {
+    assert.deepEqual(await inspectAgyBackgroundTasks(transcriptPath, convId), {
       hasActiveSchedule: true,
       hasActiveOther: false,
     });
@@ -386,7 +589,7 @@ test("inspectAgyBackgroundTasks detects active and cancelled cron schedules in t
         content: "The following is a <SYSTEM_MESSAGE> swarm update.",
       })}\n`,
     );
-    assert.deepEqual(inspectAgyBackgroundTasks(transcriptPath, convId), {
+    assert.deepEqual(await inspectAgyBackgroundTasks(transcriptPath, convId), {
       hasActiveSchedule: false,
       hasActiveOther: false,
     });
