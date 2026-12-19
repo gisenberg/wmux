@@ -18,6 +18,7 @@ export const browserOnlyE2eSpecs = [
   "agent-fleet.spec.ts",
   "agent-input-questions.spec.ts",
   "agent-notifications.spec.ts",
+  "agy-hibernation.spec.ts",
   "canvas-chrome.spec.ts",
   "direct-links.spec.ts",
   "machine-management.spec.ts",

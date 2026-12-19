@@ -104,6 +104,12 @@ export interface MachineStatus {
   online?: boolean;
 }
 
+export interface HibernatedAgyState {
+  conversationId: string;
+  hibernatedAt: string;
+  cwd?: string;
+}
+
 export interface PaneState {
   id: string;
   machineId: string;
@@ -113,6 +119,7 @@ export interface PaneState {
   cwd?: string;
   status: "idle" | "running" | "exited";
   exitCode?: number | null;
+  hibernatedAgy?: HibernatedAgyState;
   createdAt: string;
 }
 
@@ -474,6 +481,9 @@ export interface StreamStatus {
   reasonKind?: StreamReasonKind;
 }
 
+export const AGY_AUTO_HIBERNATE_HOURS = [0, 1, 4, 12, 24] as const;
+export type AgyAutoHibernateHours = (typeof AGY_AUTO_HIBERNATE_HOURS)[number];
+
 export interface WmuxSettings {
   terminalFontSize: number;
   terminalScrollbackRows: number;
@@ -485,6 +495,8 @@ export interface WmuxSettings {
   groupSidebarSessionsByHost: boolean;
   /** Open internal side-panel links (local files & local/tailnet web URLs) on plain single-click. */
   singleClickInternalLinks: boolean;
+  /** Automatically hibernate idle Antigravity (agy) panes after this many hours (0 = off). */
+  agyAutoHibernateHours: AgyAutoHibernateHours;
   machineAliases: Record<string, string>;
   collapsedWorkspaceIds: string[];
   favoriteWorkspaceIds: string[];

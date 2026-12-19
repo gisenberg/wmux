@@ -94,6 +94,7 @@ export const bootstrapRoutes: readonly ApiRoute[] = [
         terminalScrollMode?: WmuxSettings["terminalScrollMode"];
         groupSidebarSessionsByHost?: boolean;
         singleClickInternalLinks?: boolean;
+        agyAutoHibernateHours?: WmuxSettings["agyAutoHibernateHours"];
         machineAliases?: Record<string, string>;
         collapsedWorkspaceIds?: string[];
         favoriteWorkspaceIds?: string[];
@@ -107,6 +108,7 @@ export const bootstrapRoutes: readonly ApiRoute[] = [
         terminalScrollMode: body.terminalScrollMode,
         groupSidebarSessionsByHost: body.groupSidebarSessionsByHost,
         singleClickInternalLinks: body.singleClickInternalLinks,
+        agyAutoHibernateHours: body.agyAutoHibernateHours,
         machineAliases: body.machineAliases,
         collapsedWorkspaceIds: body.collapsedWorkspaceIds,
         favoriteWorkspaceIds: body.favoriteWorkspaceIds,

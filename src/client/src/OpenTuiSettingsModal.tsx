@@ -26,7 +26,7 @@ import { WMUX_MONO_FONT_FAMILY } from "./fonts";
 import { terminalColorSchemes } from "./color-schemes";
 import { useOpenTuiTheme, type OpenTuiTheme } from "./color-scheme-context";
 import { compileKeybindings, eventMatchesAction } from "../../shared/keybindings";
-import { MAX_TERMINAL_FONT_SIZE, MIN_TERMINAL_FONT_SIZE } from "./types";
+import { AGY_AUTO_HIBERNATE_HOURS, MAX_TERMINAL_FONT_SIZE, MIN_TERMINAL_FONT_SIZE } from "./types";
 import type { DurableSessionAudit, KeybindingMap, MachineStatus, WmuxSettings } from "./types";
 import type {
   BrowserSessionMetadata,
@@ -75,7 +75,8 @@ type ChoiceId =
   | "frame-rate"
   | "terminal-scroll"
   | "sidebar-host-grouping"
-  | "single-click-internal-links";
+  | "single-click-internal-links"
+  | "agy-auto-hibernate";
 type FocusId = FieldId | ChoiceId | "manage" | "close" | "audit" | "reset" | "cancel" | "save" | `cleanup:${string}` | `revoke:${string}` | `rotate:${string}`;
 
 interface EditState {
@@ -392,6 +393,15 @@ export function OpenTuiSettingsModal({
     applyNextDraft({ ...current, singleClickInternalLinks: !current.singleClickInternalLinks });
     setFocusId("single-click-internal-links");
   };
+  const adjustAgyAutoHibernate = (direction: -1 | 1) => {
+    const current = commitEditing();
+    const index = Math.max(0, AGY_AUTO_HIBERNATE_HOURS.indexOf(current.agyAutoHibernateHours));
+    applyNextDraft({
+      ...current,
+      agyAutoHibernateHours: AGY_AUTO_HIBERNATE_HOURS[modulo(index + direction, AGY_AUTO_HIBERNATE_HOURS.length)],
+    });
+    setFocusId("agy-auto-hibernate");
+  };
   const adjustFrameRate = (direction: -1 | 1) => {
     const current = commitEditing();
     const rates = [15, 30, 60] as const;
@@ -437,6 +447,7 @@ export function OpenTuiSettingsModal({
     if (id === "terminal-scroll") { adjustTerminalScroll(); return; }
     if (id === "sidebar-host-grouping") { toggleSidebarHostGrouping(); return; }
     if (id === "single-click-internal-links") { toggleSingleClickInternalLinks(); return; }
+    if (id === "agy-auto-hibernate") { adjustAgyAutoHibernate(1); return; }
     if (id.startsWith("cleanup:")) {
       commitEditing();
       const [backend, name, cleanupKey] = JSON.parse(
@@ -527,7 +538,7 @@ export function OpenTuiSettingsModal({
       moveFocus(-1);
       return;
     }
-    if (event.key === "ArrowLeft" && (focusId === "font" || focusId === "scrollback" || focusId === "scheme" || focusId === "inactive-streaming" || focusId === "frame-rate" || focusId === "terminal-scroll" || focusId === "sidebar-host-grouping" || focusId === "single-click-internal-links")) {
+    if (event.key === "ArrowLeft" && (focusId === "font" || focusId === "scrollback" || focusId === "scheme" || focusId === "inactive-streaming" || focusId === "frame-rate" || focusId === "terminal-scroll" || focusId === "sidebar-host-grouping" || focusId === "single-click-internal-links" || focusId === "agy-auto-hibernate")) {
       event.preventDefault();
       if (focusId === "scheme") adjustScheme(-1);
       else if (focusId === "inactive-streaming") adjustInactiveStreaming();
@@ -535,10 +546,11 @@ export function OpenTuiSettingsModal({
       else if (focusId === "terminal-scroll") adjustTerminalScroll();
       else if (focusId === "sidebar-host-grouping") toggleSidebarHostGrouping();
       else if (focusId === "single-click-internal-links") toggleSingleClickInternalLinks();
+      else if (focusId === "agy-auto-hibernate") adjustAgyAutoHibernate(-1);
       else adjustNumber(focusId, -1);
       return;
     }
-    if (event.key === "ArrowRight" && (focusId === "font" || focusId === "scrollback" || focusId === "scheme" || focusId === "inactive-streaming" || focusId === "frame-rate" || focusId === "terminal-scroll" || focusId === "sidebar-host-grouping" || focusId === "single-click-internal-links")) {
+    if (event.key === "ArrowRight" && (focusId === "font" || focusId === "scrollback" || focusId === "scheme" || focusId === "inactive-streaming" || focusId === "frame-rate" || focusId === "terminal-scroll" || focusId === "sidebar-host-grouping" || focusId === "single-click-internal-links" || focusId === "agy-auto-hibernate")) {
       event.preventDefault();
       if (focusId === "scheme") adjustScheme(1);
       else if (focusId === "inactive-streaming") adjustInactiveStreaming();
@@ -546,6 +558,7 @@ export function OpenTuiSettingsModal({
       else if (focusId === "terminal-scroll") adjustTerminalScroll();
       else if (focusId === "sidebar-host-grouping") toggleSidebarHostGrouping();
       else if (focusId === "single-click-internal-links") toggleSingleClickInternalLinks();
+      else if (focusId === "agy-auto-hibernate") adjustAgyAutoHibernate(1);
       else adjustNumber(focusId, 1);
       return;
     }
@@ -579,23 +592,25 @@ export function OpenTuiSettingsModal({
     const hit = hitFromEvent(event.clientX, event.clientY);
     panelRef.current?.focus();
     if (!hit) return;
-    if (hit.action === "increment" && (hit.id === "font" || hit.id === "scrollback" || hit.id === "scheme" || hit.id === "inactive-streaming" || hit.id === "frame-rate" || hit.id === "terminal-scroll" || hit.id === "sidebar-host-grouping" || hit.id === "single-click-internal-links")) {
+    if (hit.action === "increment" && (hit.id === "font" || hit.id === "scrollback" || hit.id === "scheme" || hit.id === "inactive-streaming" || hit.id === "frame-rate" || hit.id === "terminal-scroll" || hit.id === "sidebar-host-grouping" || hit.id === "single-click-internal-links" || hit.id === "agy-auto-hibernate")) {
       if (hit.id === "scheme") adjustScheme(1);
       else if (hit.id === "inactive-streaming") adjustInactiveStreaming();
       else if (hit.id === "frame-rate") adjustFrameRate(1);
       else if (hit.id === "terminal-scroll") adjustTerminalScroll();
       else if (hit.id === "sidebar-host-grouping") toggleSidebarHostGrouping();
       else if (hit.id === "single-click-internal-links") toggleSingleClickInternalLinks();
+      else if (hit.id === "agy-auto-hibernate") adjustAgyAutoHibernate(1);
       else adjustNumber(hit.id, 1);
       return;
     }
-    if (hit.action === "decrement" && (hit.id === "font" || hit.id === "scrollback" || hit.id === "scheme" || hit.id === "inactive-streaming" || hit.id === "frame-rate" || hit.id === "terminal-scroll" || hit.id === "sidebar-host-grouping" || hit.id === "single-click-internal-links")) {
+    if (hit.action === "decrement" && (hit.id === "font" || hit.id === "scrollback" || hit.id === "scheme" || hit.id === "inactive-streaming" || hit.id === "frame-rate" || hit.id === "terminal-scroll" || hit.id === "sidebar-host-grouping" || hit.id === "single-click-internal-links" || hit.id === "agy-auto-hibernate")) {
       if (hit.id === "scheme") adjustScheme(-1);
       else if (hit.id === "inactive-streaming") adjustInactiveStreaming();
       else if (hit.id === "frame-rate") adjustFrameRate(-1);
       else if (hit.id === "terminal-scroll") adjustTerminalScroll();
       else if (hit.id === "sidebar-host-grouping") toggleSidebarHostGrouping();
       else if (hit.id === "single-click-internal-links") toggleSingleClickInternalLinks();
+      else if (hit.id === "agy-auto-hibernate") adjustAgyAutoHibernate(-1);
       else adjustNumber(hit.id, -1);
       return;
     }
@@ -858,6 +873,13 @@ const buildLayout = (
     id: "inactive-streaming",
     label: "hidden tabs",
     value: draft.inactiveTabStreaming === "suspend" ? "suspend streaming" : "keep streaming live",
+    height: 2,
+  });
+  push({
+    kind: "choice",
+    id: "agy-auto-hibernate",
+    label: "agy auto-hibernate",
+    value: draft.agyAutoHibernateHours === 0 ? "Off" : `${draft.agyAutoHibernateHours}h idle`,
     height: 2,
   });
   push({

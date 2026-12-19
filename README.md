@@ -690,6 +690,14 @@ Existing pane shells must be recreated after rollout to receive the compatibilit
 The installer preserves an unmanaged extension already present at that path.
 Prime Agent is also recognized by the mobile Chat surface, can be started there, and is supported by `wmuxctl delegate` and `wmuxctl tui` on POSIX targets.
 
+Antigravity (`agy`) sessions in local durable `tmux` panes on Linux can be hibernated to release idle memory while the pane shell stays alive.
+Choose `[Z] Hibernate agy` from the workspace menu, or set `agy auto-hibernate` in Settings to sweep panes idle for 1, 4, 12, or 24 hours; the active workspace is skipped while a browser is connected.
+Hibernation fails closed: it refuses unless the hook state, the observer, `conversation_summaries.db`, the transcript, and child PTYs all show agy idle, and it re-verifies the exact process immediately before signalling it.
+The pane records the conversation ID before agy is stopped, and its sidebar row shows `☾ sleeping`.
+Clicking that workspace, or choosing `[W] Resume agy`, types `agy --resume <id>` into the pane only when the shell owns the terminal foreground and the pane is not in copy mode or the alternate screen.
+A marker appearing on its own, from the sweeper or another browser, never resumes a session.
+The browser routes are `POST /api/panes/:paneId/hibernate-agent` and `POST /api/panes/:paneId/resume-agent`.
+
 `wmuxctl delegate` provides visible one-shot delegation for OpenCode, Codex, Claude, and Prime Agent on POSIX local/SSH targets.
 It also provides durable interactive Codex delegation on Windows PowerShell-over-SSH targets.
 Adding `--session` selects a persistent Codex TUI on either POSIX or Windows instead of the one-shot JSON runner.

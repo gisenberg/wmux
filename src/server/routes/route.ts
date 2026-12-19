@@ -2,6 +2,7 @@ import type http from "node:http";
 import type { CodexTasksService } from "../codex-tasks.js";
 import type { AgentFollowUpService } from "../agent-follow-up.js";
 import type { AgentSessionService } from "../agent-sessions.js";
+import type { AgyHibernationService } from "../agy-hibernation.js";
 import type { AuthConfig, AuthPrincipal } from "../auth.js";
 import type { BrowserSessionStore } from "../browser-session-store.js";
 import type { ScopedCredentialStore } from "../scoped-credential-store.js";
@@ -60,6 +61,7 @@ export interface ServerDeps {
   browserSessionCookieSecure?: boolean;
   agentFollowUps: AgentFollowUpService;
   agentSessions: AgentSessionService;
+  agyHibernation?: AgyHibernationService;
   trustedProxies: ReadonlySet<string>;
   loginAttempts: LoginAttemptThrottle;
   state: StateStore;

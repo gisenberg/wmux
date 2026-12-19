@@ -19,6 +19,7 @@ const labels: Record<WorkspaceAgentStatus, string> = {
   completed: "done",
   failed: "failed",
   updated: "updated",
+  hibernated: "sleeping",
 };
 
 export const sidebarAgentStatusPresentation = (
@@ -46,6 +47,7 @@ export const sidebarAgentStatusPresentation = (
   if (status === "stale") return { label: labels.stale, marker: "!" };
   if (status === "completed") return { label: labels.completed, marker: "✓" };
   if (status === "failed") return { label: labels.failed, marker: "×" };
+  if (status === "hibernated") return { label: labels.hibernated, marker: "☾" };
   return {
     label: status ? labels[status] : reachable ? "online" : "offline",
     marker: reachable ? "●" : "○",

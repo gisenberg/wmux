@@ -5,9 +5,11 @@ import { EventEmitter } from "node:events";
 import { z } from "zod";
 import type { WmuxSettings } from "./types.js";
 import {
+  AGY_AUTO_HIBERNATE_HOURS,
   MAX_TERMINAL_FONT_SIZE,
   MIN_TERMINAL_FONT_SIZE,
   TERMINAL_COLOR_SCHEME_IDS,
+  type AgyAutoHibernateHours,
   type InactiveTabStreaming,
   type TerminalColorSchemeId,
   type TerminalScrollMode,
@@ -15,7 +17,7 @@ import {
 } from "../shared/protocol.js";
 
 const defaultPath = (): string => path.join(os.homedir(), ".wmux", "settings.json");
-export const CURRENT_SETTINGS_SCHEMA_VERSION = 9;
+export const CURRENT_SETTINGS_SCHEMA_VERSION = 10;
 
 const persistedSettingsSchema = z.object({
   schemaVersion: z.literal(CURRENT_SETTINGS_SCHEMA_VERSION),
@@ -27,6 +29,7 @@ const persistedSettingsSchema = z.object({
   terminalScrollMode: z.unknown().optional(),
   groupSidebarSessionsByHost: z.unknown().optional(),
   singleClickInternalLinks: z.unknown().optional(),
+  agyAutoHibernateHours: z.unknown().optional(),
   machineAliases: z.unknown().optional(),
   collapsedWorkspaceIds: z.unknown().optional(),
   favoriteWorkspaceIds: z.unknown().optional(),
@@ -41,6 +44,7 @@ export const defaultSettings: WmuxSettings = {
   terminalScrollMode: "batched",
   groupSidebarSessionsByHost: true,
   singleClickInternalLinks: false,
+  agyAutoHibernateHours: 0,
   machineAliases: {},
   collapsedWorkspaceIds: [],
   favoriteWorkspaceIds: [],
@@ -81,6 +85,7 @@ export class SettingsStore extends EventEmitter {
       terminalScrollMode: input.terminalScrollMode ?? this.settings.terminalScrollMode,
       groupSidebarSessionsByHost: input.groupSidebarSessionsByHost ?? this.settings.groupSidebarSessionsByHost,
       singleClickInternalLinks: input.singleClickInternalLinks ?? this.settings.singleClickInternalLinks,
+      agyAutoHibernateHours: input.agyAutoHibernateHours ?? this.settings.agyAutoHibernateHours,
       machineAliases: input.machineAliases ?? this.settings.machineAliases,
       collapsedWorkspaceIds: input.collapsedWorkspaceIds ?? this.settings.collapsedWorkspaceIds,
       favoriteWorkspaceIds: input.favoriteWorkspaceIds ?? this.settings.favoriteWorkspaceIds,
@@ -141,7 +146,7 @@ export class SettingsStore extends EventEmitter {
           `settings schema ${version} is newer than this wmux build supports (${CURRENT_SETTINGS_SCHEMA_VERSION})`,
         );
       }
-      const candidate = version === undefined || version === 1 || version === 2 || version === 3 || version === 4 || version === 5 || version === 6 || version === 7 || version === 8
+      const candidate = version === undefined || version === 1 || version === 2 || version === 3 || version === 4 || version === 5 || version === 6 || version === 7 || version === 8 || version === 9
         ? { ...record, schemaVersion: CURRENT_SETTINGS_SCHEMA_VERSION, colorScheme: record.colorScheme ?? defaultSettings.colorScheme }
         : record;
       const parsed = persistedSettingsSchema.parse(candidate);
@@ -177,6 +182,7 @@ const normalizeSettings = (input: {
   terminalScrollMode?: unknown;
   groupSidebarSessionsByHost?: unknown;
   singleClickInternalLinks?: unknown;
+  agyAutoHibernateHours?: unknown;
   machineAliases?: unknown;
   collapsedWorkspaceIds?: unknown;
   favoriteWorkspaceIds?: unknown;
@@ -193,6 +199,7 @@ const normalizeSettings = (input: {
   singleClickInternalLinks: typeof input.singleClickInternalLinks === "boolean"
     ? input.singleClickInternalLinks
     : defaultSettings.singleClickInternalLinks,
+  agyAutoHibernateHours: cleanAgyAutoHibernateHours(input.agyAutoHibernateHours),
   machineAliases: cleanAliases(input.machineAliases),
   collapsedWorkspaceIds: cleanWorkspaceIds(input.collapsedWorkspaceIds),
   favoriteWorkspaceIds: cleanWorkspaceIds(input.favoriteWorkspaceIds),
@@ -213,6 +220,13 @@ const cleanTuiFrameRate = (value: unknown): TuiFrameRate =>
 
 const cleanTerminalScrollMode = (value: unknown): TerminalScrollMode =>
   value === "batched" || value === "immediate" ? value : defaultSettings.terminalScrollMode;
+
+const agyAutoHibernateHourValues = new Set<number>(AGY_AUTO_HIBERNATE_HOURS);
+
+const cleanAgyAutoHibernateHours = (value: unknown): AgyAutoHibernateHours =>
+  typeof value === "number" && agyAutoHibernateHourValues.has(value)
+    ? value as AgyAutoHibernateHours
+    : defaultSettings.agyAutoHibernateHours;
 
 const clampFontSize = (value: unknown, fallback = defaultSettings.terminalFontSize): number => {
   const numeric = typeof value === "number" && Number.isFinite(value) ? value : fallback;

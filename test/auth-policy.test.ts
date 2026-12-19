@@ -96,6 +96,8 @@ const routeCases: Array<[string, string, string]> = [
   ["pane-input", "POST", "/api/panes/pane/input"], ["pane-review-create", "POST", "/api/panes/pane/reviews"],
   ["repository-snapshot-read", "GET", "/api/repository-snapshots/snapshot"],
   ["pane-notifications-read", "POST", "/api/panes/pane/notifications/read"],
+  ["pane-hibernate-agent", "POST", "/api/panes/pane/hibernate-agent"],
+  ["pane-resume-agent", "POST", "/api/panes/pane/resume-agent"],
   ["pane-close", "DELETE", "/api/tabs/tab/panes/pane"], ["attachment-read", "GET", "/api/attachments/pane/file"],
   ["file-preview", "GET", "/api/file-preview"], ["file-preview-raw", "GET", "/api/file-preview/raw"],
 ];
@@ -155,6 +157,12 @@ test("browser, automation, helper, registration, and legacy policies are separat
   assert.equal(authorizeHttpPrincipal(auth, principal("browser-session"), policy("POST", "/api/panes/pane/reviews")), true);
   assert.equal(authorizeHttpPrincipal(auth, principal("automation"), policy("POST", "/api/panes/pane/reviews")), false);
   assert.equal(authorizeHttpPrincipal(auth, principal("helper"), policy("POST", "/api/panes/pane/reviews")), false);
+  assert.equal(authorizeHttpPrincipal(auth, principal("browser-session"), policy("POST", "/api/panes/pane/hibernate-agent")), true);
+  assert.equal(authorizeHttpPrincipal(auth, principal("automation"), policy("POST", "/api/panes/pane/hibernate-agent")), false);
+  assert.equal(authorizeHttpPrincipal(auth, principal("helper"), policy("POST", "/api/panes/pane/hibernate-agent")), false);
+  assert.equal(authorizeHttpPrincipal(auth, principal("browser-session"), policy("POST", "/api/panes/pane/resume-agent")), true);
+  assert.equal(authorizeHttpPrincipal(auth, principal("automation"), policy("POST", "/api/panes/pane/resume-agent")), false);
+  assert.equal(authorizeHttpPrincipal(auth, principal("helper"), policy("POST", "/api/panes/pane/resume-agent")), false);
   assert.equal(authorizeHttpPrincipal(auth, principal("registration"), policy("POST", "/api/panes/pane/reviews")), false);
   assert.equal(authorizeHttpPrincipal(auth, principal("registered-host"), policy("POST", "/api/panes/pane/reviews")), false);
   assert.equal(authorizeHttpPrincipal(auth, principal("registration"), policy("POST", "/api/registry/hosts")), true);

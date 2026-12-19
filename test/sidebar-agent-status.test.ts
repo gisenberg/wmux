@@ -27,4 +27,8 @@ test("sidebar agent indicators distinguish work, idle heartbeat, and attention",
     sidebarAgentStatusPresentation("stale", true, 3),
     { label: "status unknown", marker: "!" },
   );
+  assert.deepEqual(
+    sidebarAgentStatusPresentation("hibernated", true, 3),
+    { label: "sleeping", marker: "☾" },
+  );
 });

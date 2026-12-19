@@ -6,8 +6,8 @@ import {
 } from "./api";
 import { OpenTuiSettingsModal } from "./OpenTuiSettingsModal";
 import { terminalColorSchemes } from "./color-schemes";
-import { MAX_TERMINAL_FONT_SIZE, MIN_TERMINAL_FONT_SIZE } from "./types";
-import type { DurableSessionAudit, KeybindingMap, MachineStatus, WmuxSettings } from "./types";
+import { AGY_AUTO_HIBERNATE_HOURS, MAX_TERMINAL_FONT_SIZE, MIN_TERMINAL_FONT_SIZE } from "./types";
+import type { AgyAutoHibernateHours, DurableSessionAudit, KeybindingMap, MachineStatus, WmuxSettings } from "./types";
 
 export const defaultSettings: WmuxSettings = {
   terminalFontSize: 14,
@@ -18,6 +18,7 @@ export const defaultSettings: WmuxSettings = {
   terminalScrollMode: "batched",
   groupSidebarSessionsByHost: true,
   singleClickInternalLinks: false,
+  agyAutoHibernateHours: 0,
   machineAliases: {},
   collapsedWorkspaceIds: [],
   favoriteWorkspaceIds: [],
@@ -241,6 +242,9 @@ const normalizeSettings = (
   singleClickInternalLinks: typeof settings.singleClickInternalLinks === "boolean"
     ? settings.singleClickInternalLinks
     : defaultSettings.singleClickInternalLinks,
+  agyAutoHibernateHours: (AGY_AUTO_HIBERNATE_HOURS as readonly number[]).includes(settings.agyAutoHibernateHours)
+    ? settings.agyAutoHibernateHours as AgyAutoHibernateHours
+    : defaultSettings.agyAutoHibernateHours,
   machineAliases: Object.fromEntries(
     Object.entries(settings.machineAliases ?? {})
       .map(([machineId, alias]) => [machineId, cleanAlias(alias)] as const)

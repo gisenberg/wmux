@@ -2,7 +2,7 @@ import type { Workspace, WorkspaceReorderPosition } from "./types";
 
 export const MAX_WORKSPACE_TREE_DEPTH = 4;
 
-export type WorkspaceAgentStatus = "running" | "heartbeat" | "waiting" | "stale" | "completed" | "failed" | "updated";
+export type WorkspaceAgentStatus = "running" | "heartbeat" | "waiting" | "stale" | "completed" | "failed" | "updated" | "hibernated";
 
 export interface WorkspaceActivityAggregate {
   unreadCount: number;
@@ -49,6 +49,7 @@ export interface WorkspaceMoveIntent {
 
 const emptyActivity = (): WorkspaceActivityAggregate => ({ unreadCount: 0, bell: false });
 const statusPriority: Record<WorkspaceAgentStatus, number> = {
+  hibernated: 0,
   completed: 1,
   updated: 2,
   heartbeat: 3,

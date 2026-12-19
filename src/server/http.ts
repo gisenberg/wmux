@@ -8,6 +8,7 @@ import type { ViteDevServer } from "vite";
 import type { DelegationConfig } from "../shared/protocol.js";
 import { AgentFollowUpService } from "./agent-follow-up.js";
 import { AgentSessionService } from "./agent-sessions.js";
+import { AgyHibernationService } from "./agy-hibernation.js";
 import type { AuthConfig } from "./auth.js";
 import { BrowserSessionStore } from "./browser-session-store.js";
 import { ScopedCredentialStore } from "./scoped-credential-store.js";
@@ -87,6 +88,7 @@ export const createHttpServer = (
     repositoryReviews?: RepositoryReviewService;
     agentSessions?: AgentSessionService;
     agentFollowUps?: AgentFollowUpService;
+    agyHibernation?: AgyHibernationService;
     delegation?: DelegationConfig;
     browserSessions?: BrowserSessionStore;
     scopedCredentials?: ScopedCredentialStore;
@@ -282,6 +284,25 @@ export const createHttpServer = (
     recoverAttached: request => recoverCodexAttachmentTarget(state.storageDirectory(), request),
   });
   sessions.setCodexAttachmentPaneGuard?.(paneId => isCodexAttachmentPane(state.storageDirectory(), paneId));
+  const agyHibernation = options.agyHibernation ?? new AgyHibernationService(
+    state,
+    settings,
+    currentMachines,
+    {
+      connectedEventClients: events.connectedEventClientCount,
+    },
+  );
+  let agySweepRunning = false;
+  const agySweepTimer = setInterval(() => {
+    if (agySweepRunning) return;
+    agySweepRunning = true;
+    void agyHibernation.sweepIdlePanes()
+      .catch(() => {})
+      .finally(() => {
+        agySweepRunning = false;
+      });
+  }, 5 * 60_000);
+  agySweepTimer.unref();
   const serverDeps: ServerDeps = {
     codexTasks,
     bindHost,
@@ -304,6 +325,7 @@ export const createHttpServer = (
     browserSessionCookieSecure,
     agentFollowUps,
     agentSessions,
+    agyHibernation,
     trustedProxies,
     loginAttempts,
     state,
@@ -390,6 +412,7 @@ export const createHttpServer = (
   });
 
   server.on("close", () => {
+    clearInterval(agySweepTimer);
     codexTasks.close();
     hostRegistry?.off("change", onRegistryChange);
     state.off("change", reconcileAgentInputSources);
@@ -400,6 +423,7 @@ export const createHttpServer = (
     events.dispose();
   });
   server.on("wmux-shutdown", () => {
+    clearInterval(agySweepTimer);
     codexTasks.close();
     agentFollowUps.dispose();
     agentInputRelay.dispose();

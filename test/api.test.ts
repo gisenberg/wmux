@@ -94,6 +94,7 @@ test("ordinary settings updates never transmit synchronized sidebar state", asyn
     terminalScrollMode: "immediate" as const,
     groupSidebarSessionsByHost: false,
     singleClickInternalLinks: true,
+    agyAutoHibernateHours: 4 as const,
     machineAliases: { local: "Local" },
     collapsedWorkspaceIds: ["newer-collapse"],
     favoriteWorkspaceIds: ["favorite"],

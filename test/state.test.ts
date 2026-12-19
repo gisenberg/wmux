@@ -401,9 +401,40 @@ test("version 9 state migrates to the long-native-title schema without rewriting
     fs.writeFileSync(filePath, JSON.stringify(previous));
 
     const migrated = new StateStore(machines, filePath).snapshot();
-    assert.equal(migrated.schemaVersion, 10);
+    assert.equal(migrated.schemaVersion, CURRENT_STATE_SCHEMA_VERSION);
     assert.equal(migrated.workspaces[0]?.name, "Existing v9 title");
     assert.equal(migrated.workspaces[0]?.tabs[0]?.title, "Existing v9 tab");
+  });
+});
+
+test("version 10 state migrates to v11 and persists pane hibernatedAgy metadata", () => {
+  withTempState((filePath) => {
+    const store = new StateStore(machines, filePath);
+    const previous = store.snapshot() as unknown as Record<string, unknown>;
+    previous.schemaVersion = 10;
+    fs.writeFileSync(filePath, JSON.stringify(previous));
+
+    const migratedStore = new StateStore(machines, filePath);
+    const paneId = migratedStore.snapshot().workspaces[0].tabs[0].panes[0].id;
+    assert.equal(migratedStore.snapshot().schemaVersion, CURRENT_STATE_SCHEMA_VERSION);
+    assert.equal(migratedStore.findPane(paneId)?.hibernatedAgy, undefined);
+
+    const updated = migratedStore.setPaneHibernatedAgy(paneId, {
+      conversationId: "conv-abc-123",
+      hibernatedAt: "2026-12-18T12:00:00.000Z",
+      cwd: "/tmp/project",
+    });
+    assert.equal(updated, true);
+
+    const reloaded = new StateStore(machines, filePath);
+    assert.deepEqual(reloaded.findPane(paneId)?.hibernatedAgy, {
+      conversationId: "conv-abc-123",
+      hibernatedAt: "2026-12-18T12:00:00.000Z",
+      cwd: "/tmp/project",
+    });
+
+    assert.equal(reloaded.setPaneHibernatedAgy(paneId, undefined), true);
+    assert.equal(new StateStore(machines, filePath).findPane(paneId)?.hibernatedAgy, undefined);
   });
 });
 
