@@ -994,3 +994,212 @@ test("table-cell paths wrapped mid-extension at the column edge stay whole", () 
     }
   }
 });
+
+test("detects local file paths followed by sentence punctuation, delimiters, and broad/CAD/Godot extensions", () => {
+  const opts = { cwd: "/home/iceparrot", localFiles: true };
+
+  // Real-world regressions from ws_15dee24362165c0302a533ce2b9436d3 and ws_433c2ee31dd52ccd2010e2a664988765.
+  const cfdLines = [
+    "  Completed the constrained excimer-chamber wall optimization. Full tables are in",
+    "  .gemini/antigravity-cli/brain/44d98f6a-193d-4cf4-9916-5929f27a562a/excimer_wall_optimization_report.md.",
+    "  • Optimized CAD & Optional 3D Viewer (HTTP 200): /mnt/storage/3d_models/projects/excimer-chamber-wall-opt/STEP/v4_streamlined_dual_vane.step | V4 3D Flow GLB https://haswell.tailac3d8.ts.net:7447/2f7637b7-699e-500a-b2c2-1e9d6ff0ff58?token=32503680000.r41qQPzO7JzEbOv1ciAwrQW8CToZY-wZUF5z-Cz5Z7A | V0 3D Flow GLB",
+    "  • Explored 4 files (v0_baseline_screen/heatmap_2d.png, v1_attached_diffuser_screen/heatmap_2d.png, +1)",
+    "  Audio cues: audio/sfx/tiger_die_hit.ogg, audio/sfx/tiger_die_roll.ogg, and audio/sfx/tiger_die_miss.ogg.",
+  ];
+  const cfdCols = Math.max(...cfdLines.map((line) => line.length)) + 4;
+  const cfdBuf = makeBuffer(cfdLines.map((text) => ({ text, cols: cfdCols })), cfdCols);
+
+  const reportMatches = findTerminalUrlLinks(cfdBuf, 1, opts);
+  assert.deepEqual(reportMatches.map((m) => m.text), [
+    "file:///home/iceparrot/.gemini/antigravity-cli/brain/44d98f6a-193d-4cf4-9916-5929f27a562a/excimer_wall_optimization_report.md",
+  ]);
+  // Trailing period must NOT be included in the link range.
+  assert.equal(cfdLines[1]![reportMatches[0]!.range.end.x], "d");
+
+  const cadLineMatches = findTerminalUrlLinks(cfdBuf, 2, opts).sort((a, b) => a.range.start.x - b.range.start.x);
+  assert.deepEqual(cadLineMatches.map((m) => m.text), [
+    "file:///mnt/storage/3d_models/projects/excimer-chamber-wall-opt/STEP/v4_streamlined_dual_vane.step",
+    "https://haswell.tailac3d8.ts.net:7447/2f7637b7-699e-500a-b2c2-1e9d6ff0ff58?token=32503680000.r41qQPzO7JzEbOv1ciAwrQW8CToZY-wZUF5z-Cz5Z7A",
+  ]);
+
+  const exploredMatches = findTerminalUrlLinks(cfdBuf, 3, opts).sort((a, b) => a.range.start.x - b.range.start.x);
+  assert.deepEqual(exploredMatches.map((m) => m.text), [
+    "file:///home/iceparrot/v0_baseline_screen/heatmap_2d.png",
+    "file:///home/iceparrot/v1_attached_diffuser_screen/heatmap_2d.png",
+  ]);
+
+  const audioListMatches = findTerminalUrlLinks(cfdBuf, 4, opts).sort((a, b) => a.range.start.x - b.range.start.x);
+  assert.deepEqual(audioListMatches.map((m) => m.text), [
+    "file:///home/iceparrot/audio/sfx/tiger_die_hit.ogg",
+    "file:///home/iceparrot/audio/sfx/tiger_die_roll.ogg",
+    "file:///home/iceparrot/audio/sfx/tiger_die_miss.ogg",
+  ]);
+
+  // Exhaustive trailing punctuation, wrapping delimiters, anchors, and URL colon trimming.
+  const punctuationCases: Array<[string, string[]]> = [
+    ["See /tmp/a/report.md.", ["file:///tmp/a/report.md"]],
+    ["See /tmp/a/report.md:", ["file:///tmp/a/report.md"]],
+    ["See /tmp/a/report.md...", ["file:///tmp/a/report.md"]],
+    ["See /tmp/a/report.md, /tmp/a/other.png;", ["file:///tmp/a/report.md", "file:///tmp/a/other.png"]],
+    ["Open (/tmp/a/report.md) or [/tmp/a/other.md]!", ["file:///tmp/a/report.md", "file:///tmp/a/other.md"]],
+    ["Quoted '/tmp/a/one.gd', \"/tmp/a/two.tscn\", `/tmp/a/three.tres`?", [
+      "file:///tmp/a/one.gd",
+      "file:///tmp/a/two.tscn",
+      "file:///tmp/a/three.tres",
+    ]],
+    ["Env OUT=/mnt/storage/model/part.3mf and STL=/mnt/storage/model/part.stl.", [
+      "file:///mnt/storage/model/part.3mf",
+      "file:///mnt/storage/model/part.stl",
+    ]],
+    ["Anchors /tmp/a/app.ts:42., /tmp/a/app.ts:42:7:, /tmp/a/app.ts#L10-L20.", [
+      "file:///tmp/a/app.ts:42",
+      "file:///tmp/a/app.ts:42:7",
+      "file:///tmp/a/app.ts#L10-L20",
+    ]],
+    ["Custom explicit ext /mnt/storage/weights.safetensors and ~/notes/table.parquet.", [
+      "file:///mnt/storage/weights.safetensors",
+      "file:///home/iceparrot/notes/table.parquet",
+    ]],
+    ["CAD/CFD/KiCad src/part.glb src/mesh.vtu hw/board.kicad_pcb robot/bot.urdf", [
+      "file:///home/iceparrot/src/part.glb",
+      "file:///home/iceparrot/src/mesh.vtu",
+      "file:///home/iceparrot/hw/board.kicad_pcb",
+      "file:///home/iceparrot/robot/bot.urdf",
+    ]],
+    ["Trailing colon on URL: https://haswell.tailac3d8.ts.net:7447/doc:", [
+      "https://haswell.tailac3d8.ts.net:7447/doc",
+    ]],
+  ];
+  for (const [text, expected] of punctuationCases) {
+    const buf = makeBuffer([{ text, cols: text.length + 4 }], text.length + 4);
+    const got = findTerminalUrlLinks(buf, 0, opts)
+      .sort((a, b) => a.range.start.x - b.range.start.x)
+      .map((m) => m.text);
+    assert.deepEqual(got, expected, `failed for: ${text}`);
+  }
+
+  // Negative cases: never falsely match numeric version paths, extensionless segments,
+  // unknown extensions on bare prose, or partial prefixes of longer tokens.
+  const negativeCases = [
+    "Version /api/v1.0/users and /usr/bin/python3.12",
+    "Plain slash and/or either/or with no extension",
+    "Bare prose e.g./foo.notanext should not match",
+    "Path /tmp/a/report.md/child or /tmp/a/report.md-old",
+  ];
+  for (const text of negativeCases) {
+    const buf = makeBuffer([{ text, cols: text.length + 4 }], text.length + 4);
+    assert.deepEqual(findTerminalUrlLinks(buf, 0, opts), [], `unexpected match for: ${text}`);
+  }
+});
+
+test("reassembles TUI hard-wrapped local file paths and URLs in prose and bullet lists without gluing prose", () => {
+  const opts = { cwd: "/home/iceparrot", localFiles: true };
+
+  // 1. Hard-wrapped absolute path in 2-space indented prose (isWrapped: false).
+  const proseLines = [
+    "  See /mnt/storage/3d_models/projects/excimer-chamber-wall-opt/runs/v4_streamlined",
+    "  _dual_vane_verified_200W/heatmap_2d.png. Next sentence starts here.",
+  ];
+  const proseCols = proseLines[0]!.length + 2;
+  const proseBuf = makeBuffer(proseLines.map((text) => ({ text, cols: proseCols })), proseCols);
+  for (const row of [0, 1]) {
+    assert.deepEqual(
+      findTerminalUrlLinks(proseBuf, row, opts).map((m) => m.text),
+      ["file:///mnt/storage/3d_models/projects/excimer-chamber-wall-opt/runs/v4_streamlined_dual_vane_verified_200W/heatmap_2d.png"],
+      `hard-wrapped prose row ${row}`,
+    );
+  }
+
+  // 2. Hard-wrapped relative .gemini path in bullet list with hanging indent.
+  const bulletPathLines = [
+    "  • Report: .gemini/antigravity-cli/brain/44d98f6a-193d-4cf4-9916-5929f27a562a/excimer",
+    "    _wall_optimization_report.md.",
+  ];
+  const bulletCols = bulletPathLines[0]!.length + 2;
+  const bulletBuf = makeBuffer(bulletPathLines.map((text) => ({ text, cols: bulletCols })), bulletCols);
+  for (const row of [0, 1]) {
+    assert.deepEqual(
+      findTerminalUrlLinks(bulletBuf, row, opts).map((m) => m.text),
+      ["file:///home/iceparrot/.gemini/antigravity-cli/brain/44d98f6a-193d-4cf4-9916-5929f27a562a/excimer_wall_optimization_report.md"],
+      `hard-wrapped bullet path row ${row}`,
+    );
+  }
+
+  // 3. Hard-wrapped https:// URL in bullet list with hanging indent.
+  const bulletUrlLines = [
+    "  • Viewer: https://haswell.tailac3d8.ts.net:7447/2f7637b7-699e-500a-b2c2-1e9d6ff0ff58",
+    "    ?token=32503680000.r41qQPzO7JzEbOv1ciAwrQW8CToZY",
+  ];
+  const bulletUrlCols = bulletUrlLines[0]!.length + 2;
+  const bulletUrlBuf = makeBuffer(bulletUrlLines.map((text) => ({ text, cols: bulletUrlCols })), bulletUrlCols);
+  for (const row of [0, 1]) {
+    assert.deepEqual(
+      findTerminalUrlLinks(bulletUrlBuf, row, opts).map((m) => m.text),
+      ["https://haswell.tailac3d8.ts.net:7447/2f7637b7-699e-500a-b2c2-1e9d6ff0ff58?token=32503680000.r41qQPzO7JzEbOv1ciAwrQW8CToZY"],
+      `hard-wrapped bullet url row ${row}`,
+    );
+  }
+
+  // 4. Anti-glue guard: a complete path ending right at the margin must NOT glue
+  // ordinary prose words from the next line onto its extension.
+  const antiGlueLines = [
+    "  Full verification summary is written to /mnt/storage/projects/excimer/report.md",
+    "  and comparison plots are saved in /mnt/storage/projects/excimer/heatmap_2d.png.",
+  ];
+  const antiGlueCols = antiGlueLines[0]!.length + 1;
+  const antiGlueBuf = makeBuffer(antiGlueLines.map((text) => ({ text, cols: antiGlueCols })), antiGlueCols);
+  assert.deepEqual(
+    findTerminalUrlLinks(antiGlueBuf, 0, opts).map((m) => m.text),
+    ["file:///mnt/storage/projects/excimer/report.md"],
+  );
+  assert.deepEqual(
+    findTerminalUrlLinks(antiGlueBuf, 1, opts).map((m) => m.text),
+    ["file:///mnt/storage/projects/excimer/heatmap_2d.png"],
+  );
+});
+
+test("OSC 8 file:// hyperlinks resolve on local panes and are blocked on remote panes", () => {
+  const rowText = "  • Before vs. After: V0 Baseline XZ vs. V4 Optimized XZ";
+  const labelStart = rowText.indexOf("V0 Baseline XZ");
+  const labelEnd = labelStart + "V0 Baseline XZ".length - 1;
+  const fileUri = "file:///mnt/storage/3d_models/projects/excimer-chamber-wall-opt/runs/v0_baseline_verified_200W/heatmap_2d.png";
+  const httpUri = "https://haswell.tailac3d8.ts.net:7447/2f7637b7?token=abc";
+
+  const makeOsc8Term = (uri: string): TerminalWithLinkSurface => ({
+    buffer: {
+      active: {
+        type: "normal",
+        length: 1,
+        getLine: () => ({
+          length: rowText.length,
+          getCell: (x: number) => ({
+            getCodepoint: () => rowText.codePointAt(x) ?? 32,
+            getHyperlinkId: () => (x >= labelStart && x <= labelEnd ? 1 : 0),
+          }),
+        }),
+      },
+    },
+    wasmTerm: {
+      isAlternateScreen: () => false,
+      getScrollbackLength: () => 0,
+      getHyperlinkUri: (_row: number, col: number) =>
+        col >= labelStart && col <= labelEnd ? uri : undefined,
+    },
+  });
+
+  // Local pane allows OSC 8 file:// links.
+  assert.equal(
+    findTerminalLinkAtCell(makeOsc8Term(fileUri), labelStart + 2, 0, { localFiles: true }),
+    fileUri,
+  );
+  // Remote pane blocks OSC 8 file:// links so remote output cannot preview local server files.
+  assert.equal(
+    findTerminalLinkAtCell(makeOsc8Term(fileUri), labelStart + 2, 0, { localFiles: false }),
+    null,
+  );
+  // Remote pane still allows safe https:// OSC 8 links.
+  assert.equal(
+    findTerminalLinkAtCell(makeOsc8Term(httpUri), labelStart + 2, 0, { localFiles: false }),
+    httpUri,
+  );
+});

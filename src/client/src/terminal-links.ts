@@ -121,14 +121,20 @@ const URL_SCHEME_PREFIX =
 const URL_REGEX =
   /(?<![a-z0-9_+-])(?:(?:mailto:|tel:|magnet:|news:)|([a-z][a-z0-9+.-]{1,31}):\/\/)[\w\-.~:\/?#@!$&*+,;=%()]+/gi;
 const LOCAL_FILE_EXT_PATTERN =
-  "md|markdown|mdx|html|htm|txt|log|json|jsonl|yaml|yml|toml|ini|conf|cfg|csv|tsv|xml|svg|png|jpe?g|gif|webp|avif|bmp|ico|pdf|wav|wave|ogg|oga|opus|mp3|flac|m4a|aac|weba|aiff?|tsx?|jsx?|mjs|cjs|py|sh|bash|zsh|css|scss|rs|go|c|h|cpp|hpp|java|rb|sql|diff|patch|service|timer";
+  "md|markdown|mdx|html|htm|txt|log|json|jsonl|yaml|yml|toml|ini|conf|cfg|csv|tsv|xml|svg|png|jpe?g|gif|webp|avif|bmp|ico|pdf|wav|wave|ogg|oga|opus|mp3|flac|m4a|aac|weba|aiff?|mp4|webm|mov|mkv|avi|step|stp|stl|3mf|glb|gltf|obj|dxf|xbf|ply|scad|vtk|vtu|foam|kicad_pcb|kicad_sch|urdf|srdf|mjcf|gd|tscn|tres|gdshader|import|tsx?|jsx?|mjs|cjs|py|pyi|sh|bash|zsh|fish|css|scss|less|rs|go|c|h|cc|hh|cpp|hpp|cxx|hxx|java|kt|kts|swift|zig|lua|rb|php|pl|r|sql|graphql|gql|prisma|proto|pbtxt|vue|svelte|astro|wgsl|glsl|vert|frag|hlsl|cu|cuh|tex|bib|rst|org|adoc|env|lock|diff|patch|service|timer|socket|mount|target|cmake|tf|hcl|nix|zip|tar|gz|tgz|xz|zst|7z";
+const EXPLICIT_LOCAL_FILE_EXT_PATTERN = "(?:[A-Za-z][A-Za-z0-9_]{0,11}|3mf|7z)";
 const LOCAL_FILE_ANCHOR_PATTERN = "(?::(\\d+)(?:-(\\d+)|:(\\d+))?|#(L?\\d+(?:-L?\\d+)?))?";
+const LOCAL_FILE_BOUNDARY_LOOKAHEAD = "(?![A-Za-z0-9_/-]|\\.[A-Za-z0-9_/-]|:[0-9A-Za-z_/-])";
 const ANCHORED_LOCAL_FILE_PATH_REGEX = new RegExp(
-  `^(\\/(?:[A-Za-z0-9._@+-]+\\/)+[A-Za-z0-9._@+-]+\\.(?:${LOCAL_FILE_EXT_PATTERN}))${LOCAL_FILE_ANCHOR_PATTERN}(?![A-Za-z0-9_./:-])`,
+  `^(\\/(?:[A-Za-z0-9._@+-]+\\/)+[A-Za-z0-9._@+-]+\\.(?:${EXPLICIT_LOCAL_FILE_EXT_PATTERN}))${LOCAL_FILE_ANCHOR_PATTERN}${LOCAL_FILE_BOUNDARY_LOOKAHEAD}`,
   "i",
 );
 const ANCHORED_RELATIVE_FILE_PATH_REGEX = new RegExp(
-  `^((?:~\\/|\\.\\/|(?![0-9]+\\/)[A-Za-z0-9._@+-]+\\/)(?:[A-Za-z0-9._@+-]+\\/)*[A-Za-z0-9._@+-]+\\.(?:${LOCAL_FILE_EXT_PATTERN}))${LOCAL_FILE_ANCHOR_PATTERN}(?![A-Za-z0-9_./:-])`,
+  `^((?:(?:~\\/|\\.\\/|\\.[A-Za-z0-9._@+-]+\\/)(?:[A-Za-z0-9._@+-]+\\/)*[A-Za-z0-9._@+-]+\\.(?:${EXPLICIT_LOCAL_FILE_EXT_PATTERN})|(?![0-9]+\\/)[A-Za-z0-9._@+-]+\\/(?:[A-Za-z0-9._@+-]+\\/)*[A-Za-z0-9._@+-]+\\.(?:${LOCAL_FILE_EXT_PATTERN})))${LOCAL_FILE_ANCHOR_PATTERN}${LOCAL_FILE_BOUNDARY_LOOKAHEAD}`,
+  "i",
+);
+const KNOWN_LOCAL_FILE_EXT_END_REGEX = new RegExp(
+  `\\.(?:${LOCAL_FILE_EXT_PATTERN})${LOCAL_FILE_ANCHOR_PATTERN}$`,
   "i",
 );
 const LOCAL_PATH_START_REGEX =
@@ -137,14 +143,15 @@ const RELATIVE_PATH_START_REGEX =
   /(?<![a-zA-Z0-9_./:~-])(?:~\/|\.\/|(?![0-9]+\/)[A-Za-z0-9._@+-]+\/)[A-Za-z0-9._@+-]*(?:\/[A-Za-z0-9._@+-]*)*(?::\d+(?:-\d+|:\d+)?|#L?\d+(?:-L?\d+)?)?/g;
 const PATH_CONT_REGEX = /^[A-Za-z0-9._@+/:~#-]+/;
 const COMPLETE_LOCAL_PATH_END_REGEX = new RegExp(
-  `\\.(?:${LOCAL_FILE_EXT_PATTERN})${LOCAL_FILE_ANCHOR_PATTERN}$`,
+  `\\.(?:${EXPLICIT_LOCAL_FILE_EXT_PATTERN})${LOCAL_FILE_ANCHOR_PATTERN}[.,;:!?\\])'"]*$`,
   "i",
 );
 const NEW_LOCAL_PATH_ROOT_REGEX = /^(?:\/|~\/|\.\/|[A-Za-z0-9._@+-]+\/)/;
+const LIST_BULLET_PREFIX_REGEX = /^(?:[•◦▪▸*-]|\d+[.)])\s+/;
 const TABLE_COL_SEP_CHARS = new Set(["│", "┃", "║", "┆", "┇", "┊", "┋"]);
 const TABLE_RULE_ONLY_REGEX = /^[\s─━═┼╋╬├┤┬┴┌┐└┘╞╡╪╟╢╫│┃║┆┇┊┋]+$/;
 const URL_CONT_REGEX = /^[\w\-.~:\/?#@!$&*+,;=%()]+/;
-const TRAILING_PUNCTUATION = /[.,;!?\]]+$/;
+const TRAILING_PUNCTUATION = /[.,;:!?\]]+$/;
 const URL_SYNTAX_CHAR = /[/?&=+%_~#@:0-9-]/;
 const DANGLING_URL_END = /(?:[/?&=+%:_-]|%[0-9a-fA-F]?)$/;
 const MIN_URL_LENGTH = 9;
@@ -866,9 +873,15 @@ export const findTerminalUrlLinks = (
 
         if (!sameContainerGeometry(curGeom, nextGeom)) break;
 
+        const curLineSlice = curGeom.text.slice(curGeom.contentStart, curGeom.contentEnd + 1);
+        const bulletMatch = LIST_BULLET_PREFIX_REGEX.exec(curLineSlice);
+        const bulletContentStart = bulletMatch
+          ? curGeom.contentStart + bulletMatch[0].length
+          : -1;
         const indentMatches =
           nextGeom.contentStart === curGeom.contentStart ||
-          (curGeom.row === row && nextGeom.contentStart === matchStartCol);
+          (curGeom.row === row && nextGeom.contentStart === matchStartCol) ||
+          (bulletContentStart >= 0 && nextGeom.contentStart === bulletContentStart);
         if (!indentMatches) break;
 
         const nextSlice = nextGeom.text.slice(nextGeom.contentStart, nextGeom.contentEnd + 1);
@@ -974,31 +987,101 @@ export const findTerminalUrlLinks = (
             pathStart = startRegex.exec(scanSlice);
             continue;
           }
-          const segments: LinkSegment[] = [
+          const segments: Array<LinkSegment & { hardWrapped?: boolean }> = [
             { row, startCol: matchStartCol, endCol: matchEndCol, text: pathStart[0] },
           ];
           let curGeom = startGeom;
           let curSegEndCol = matchEndCol;
           let wrapCount = 0;
+          let assembledSoFar = pathStart[0];
           while (curSegEndCol === curGeom.contentEnd && wrapCount < MAX_WRAP_ROWS) {
             const nextGeom = getRow(curGeom.row + 1);
-            if (!nextGeom || nextGeom.empty || !nextGeom.isWrapped) break;
-            const contMatch = PATH_CONT_REGEX.exec(nextGeom.text);
+            if (!nextGeom || nextGeom.empty) break;
+            if (nextGeom.isWrapped) {
+              const contMatch = PATH_CONT_REGEX.exec(nextGeom.text);
+              if (!contMatch) break;
+              const contText = contMatch[0];
+              const contEndCol = contText.length - 1;
+              segments.push({
+                row: nextGeom.row,
+                startCol: 0,
+                endCol: contEndCol,
+                text: contText,
+              });
+              assembledSoFar += contText;
+              curGeom = nextGeom;
+              curSegEndCol = contEndCol;
+              wrapCount += 1;
+              continue;
+            }
+
+            // Support TUI hard-wrapped paths (e.g. agy / Codex / Rich prose and bullet lists).
+            if (!sameContainerGeometry(curGeom, nextGeom)) break;
+            const curLineSlice = curGeom.text.slice(curGeom.contentStart, curGeom.contentEnd + 1);
+            const bulletMatch = LIST_BULLET_PREFIX_REGEX.exec(curLineSlice);
+            const bulletContentStart = bulletMatch
+              ? curGeom.contentStart + bulletMatch[0].length
+              : -1;
+            const indentMatches =
+              nextGeom.contentStart === curGeom.contentStart ||
+              (curGeom.row === row && nextGeom.contentStart === matchStartCol) ||
+              (bulletContentStart >= 0 && nextGeom.contentStart === bulletContentStart);
+            if (!indentMatches) break;
+
+            const rightMargin = curGeom.rightBoundary - 1 - curGeom.contentEnd;
+            const maxRightMargin = Math.max(8, curGeom.contentStart + 4);
+            const curContentWidth = curGeom.contentEnd - curGeom.contentStart + 1;
+            const nearRightEdge = rightMargin <= maxRightMargin;
+            const fixedWidthWrap = curContentWidth >= MIN_FIXED_WRAP_WIDTH;
+            if (!nearRightEdge && !fixedWidthWrap) break;
+
+            const nextSlice = nextGeom.text.slice(nextGeom.contentStart, nextGeom.contentEnd + 1);
+            const contMatch = PATH_CONT_REGEX.exec(nextSlice);
             if (!contMatch) break;
             const contText = contMatch[0];
-            const contEndCol = contText.length - 1;
+            if (URL_SCHEME_PREFIX.test(contText)) break;
+
+            // If the path so far is already a valid complete path, only continue across a
+            // hard wrap when it was split right at the column edge AND the continuation
+            // either begins with a path/anchor delimiter or completes a known extension
+            // (e.g. .ts + x -> .tsx), never gluing ordinary prose words onto a finished path.
+            const alreadyComplete = Boolean(anchoredRegex.exec(assembledSoFar));
+            if (alreadyComplete) {
+              if (rightMargin > 2 || NEW_LOCAL_PATH_ROOT_REGEX.test(contText)) break;
+              const startsWithPathOrAnchorChar = /^[/.:_#-]|^[A-Za-z0-9_-]+\//.test(contText);
+              const completesKnownExt = KNOWN_LOCAL_FILE_EXT_END_REGEX.test(assembledSoFar + contText);
+              if (!startsWithPathOrAnchorChar && !completesKnownExt) break;
+            }
+
+            const contEndCol = nextGeom.contentStart + contText.length - 1;
             segments.push({
               row: nextGeom.row,
-              startCol: 0,
+              startCol: nextGeom.contentStart,
               endCol: contEndCol,
               text: contText,
+              hardWrapped: true,
             });
+            assembledSoFar += contText;
             curGeom = nextGeom;
             curSegEndCol = contEndCol;
             wrapCount += 1;
           }
-          const assembledRaw = segments.map((seg) => seg.text).join("");
-          const fullMatch = anchoredRegex.exec(assembledRaw);
+
+          // Pick the longest segment prefix that yields a valid anchored path match
+          // so a speculative hard-wrap continuation that didn't complete a path still
+          // falls back cleanly to an earlier complete match.
+          let fullMatch: RegExpExecArray | null = null;
+          let matchedSegments: readonly LinkSegment[] = segments;
+          for (let segCount = segments.length; segCount >= 1; segCount -= 1) {
+            const candidateSegments = segments.slice(0, segCount);
+            const candidateRaw = candidateSegments.map((seg) => seg.text).join("");
+            const candidateMatch = anchoredRegex.exec(candidateRaw);
+            if (candidateMatch && candidateMatch[1]) {
+              fullMatch = candidateMatch;
+              matchedSegments = candidateSegments;
+              break;
+            }
+          }
           if (fullMatch && fullMatch[1]) {
             const rawPath = fullMatch[1];
             const resolved = isRelative
@@ -1006,7 +1089,7 @@ export const findTerminalUrlLinks = (
               : !rawPath.includes("/../") && !rawPath.endsWith("/..")
                 ? rawPath
                 : null;
-            const endPos = resolved ? segmentEndPosition(segments, fullMatch[0].length) : null;
+            const endPos = resolved ? segmentEndPosition(matchedSegments, fullMatch[0].length) : null;
             if (resolved && endPos) {
               const overlapsExisting = found.some(
                 (existing) =>
@@ -1325,7 +1408,13 @@ export const findTerminalLinkAtCell = (
       screenRow < 0
         ? term.wasmTerm.getScrollbackHyperlinkUri?.(bufferRow, col)
         : term.wasmTerm.getHyperlinkUri?.(screenRow, col);
-    if (uri && isClickableTerminalLinkUrl(uri)) return uri.trim();
+    if (
+      uri &&
+      (isSafeTerminalLinkUrl(uri) ||
+        (allowsLocalFileLinks(options) && isSidePanelFileLinkUrl(uri)))
+    ) {
+      return uri.trim();
+    }
   }
 
   const matches = findTerminalUrlLinks(buffer, bufferRow, options);
