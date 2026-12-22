@@ -143,6 +143,9 @@ test("tmux sessions override unsafe user lifecycle and mouse preferences", { ski
     );
     const runtime = fs.readFileSync(spec.args[0], "utf8");
     assert.match(runtime, /tmux set-option -t 'wmux_pane_tmux_detach' destroy-unattached off/);
+    assert.match(runtime, /env -u WMUX_PANE_ID -u WMUX_WORKSPACE_ID .* tmux -u new-session/);
+    assert.match(runtime, /tmux set-environment -gu "\$wmux_env"/);
+    assert.match(runtime, /tmux set-environment -t 'wmux_pane_tmux_detach' WMUX_PANE_ID 'pane_tmux_detach'/);
     assert.match(runtime, /tmux set-option -t 'wmux_pane_tmux_detach' mouse off/);
   } finally {
     if (previousRuntimeDir === undefined) delete process.env.XDG_RUNTIME_DIR;

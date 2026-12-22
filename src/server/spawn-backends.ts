@@ -791,7 +791,22 @@ unset -f __wmux_stage_agent_input_v1;`
     : "";
   const startDir = cwd ? `cd ${shellQuote(cwd)} 2>/dev/null || true;` : "";
   const paneCommand = `${startDir} ${agentInputPathExports} ${exports} ${pathExport} ${shellCommand}`;
+  const tmuxPaneScopedEnvVars = [
+    "WMUX_PANE_ID",
+    "WMUX_WORKSPACE_ID",
+    "WMUX_TAB_ID",
+    "WMUX_WORKSPACE_NAME",
+    "WMUX_TAB_TITLE",
+    "WMUX_AGENT_INPUT_CAPABILITY_PATH",
+    "WMUX_AGENT_INPUT_CREDENTIAL_PATH",
+    "WMUX_BACKEND_NONCE",
+  ];
+  const tmuxScrubPrefix = [
+    "env",
+    ...tmuxPaneScopedEnvVars.flatMap((name) => ["-u", name]),
+  ].join(" ");
   const tmuxCreateCommand = [
+    tmuxScrubPrefix,
     "tmux",
     "-u",
     "new-session",
@@ -807,8 +822,14 @@ unset -f __wmux_stage_agent_input_v1;`
   ].join(" ");
   const tmuxTarget = shellQuote(sessionName);
   const tmuxAttachCommand = `tmux -u attach-session -t ${tmuxTarget}`;
+  const tmuxScrubGlobalEnv = `for wmux_env in ${tmuxPaneScopedEnvVars.join(" ")}; do tmux set-environment -gu "$wmux_env" >/dev/null 2>&1 || true; done`;
+  const tmuxSessionEnvExports = (["WMUX_PANE_ID", "WMUX_WORKSPACE_ID", "WMUX_TAB_ID"] as const)
+    .filter((key) => Boolean(extraEnv[key]))
+    .map((key) => `tmux set-environment -t ${tmuxTarget} ${key} ${shellQuote(extraEnv[key]!)} >/dev/null 2>&1 || true`);
   const tmuxCommand = [
     `tmux has-session -t ${tmuxTarget} 2>/dev/null || ${tmuxCreateCommand}`,
+    tmuxScrubGlobalEnv,
+    ...tmuxSessionEnvExports,
     `tmux set-option -t ${tmuxTarget} history-limit 100000 >/dev/null 2>&1 || true`,
     `tmux set-option -t ${tmuxTarget} destroy-unattached off >/dev/null 2>&1 || true`,
     `tmux set-option -t ${tmuxTarget} status off >/dev/null 2>&1 || true`,
