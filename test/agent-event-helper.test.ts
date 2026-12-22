@@ -1978,6 +1978,8 @@ test("wmux-agent-event overrides stale WMUX_* env from the live wmux tmux sessio
             workspaceId: "ws_real_999",
             tabId: "tab_real_999",
           },
+          // Large state payload (>256 KiB) ensures post_json does not truncate before parsing.
+          state: { padding: "x".repeat(320 * 1024) },
         }));
         return;
       }

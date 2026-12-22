@@ -210,7 +210,7 @@ def post_json(url, payload):
         method="POST",
     )
     with urllib.request.urlopen(request, timeout=15) as response:
-        raw = response.read(256 * 1024).decode("utf-8", errors="replace").strip()
+        raw = response.read(8 * 1024 * 1024).decode("utf-8", errors="replace").strip()
         if not raw:
             return {}
         try:
