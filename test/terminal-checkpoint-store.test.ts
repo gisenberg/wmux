@@ -123,6 +123,13 @@ test("checkpoint pruning removes panes no longer present in state", () => {
   }
 });
 
+// Lets the debounce timer (at most 10 ms in these tests) fire, then waits for
+// the background write itself, whose fsync can take hundreds of milliseconds.
+const settleBackgroundWrites = async (store: TerminalCheckpointStore) => {
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  await store.whenIdle();
+};
+
 test("scheduled checkpoints persist asynchronously without blocking and skip identical writes", async () => {
   const directory = privateTempDirectory(
     path.join(os.tmpdir(), "wmux-checkpoint-async-"),
@@ -130,7 +137,7 @@ test("scheduled checkpoints persist asynchronously without blocking and skip ide
   try {
     const store = new TerminalCheckpointStore(directory, 10);
     store.schedule("pane-async", "raw-pty", () => checkpoint("async-one"));
-    await new Promise((resolve) => setTimeout(resolve, 120));
+    await settleBackgroundWrites(store);
     assert.deepEqual(
       store.load("pane-async", "raw-pty"),
       checkpoint("async-one"),
@@ -142,7 +149,7 @@ test("scheduled checkpoints persist asynchronously without blocking and skip ide
     assertPrivateFile(checkpointPath);
     const mtimeBefore = fs.statSync(checkpointPath).mtimeMs;
     store.schedule("pane-async", "raw-pty", () => checkpoint("async-one"));
-    await new Promise((resolve) => setTimeout(resolve, 120));
+    await settleBackgroundWrites(store);
     assert.equal(fs.statSync(checkpointPath).mtimeMs, mtimeBefore);
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
@@ -170,7 +177,7 @@ const interruptInFlightWrite = async (
   await new Promise((resolve) => setTimeout(resolve, 20));
   assert.ok(interrupted, "background write should have started");
   await interrupted;
-  await new Promise((resolve) => setTimeout(resolve, 150));
+  await store.whenIdle();
 };
 
 test("a synchronous save supersedes an in-flight background checkpoint", async () => {
@@ -230,12 +237,12 @@ test("a pruned pane writes again after its checkpoint is rescheduled", async () 
   try {
     const store = new TerminalCheckpointStore(directory, 0);
     store.schedule("pane-again", "raw-pty", () => checkpoint("same"));
-    await new Promise((resolve) => setTimeout(resolve, 120));
+    await settleBackgroundWrites(store);
     store.prune(new Set());
     assert.equal(store.load("pane-again", "raw-pty"), undefined);
     // The identical-snapshot skip must not suppress the rewrite after prune.
     store.schedule("pane-again", "raw-pty", () => checkpoint("same"));
-    await new Promise((resolve) => setTimeout(resolve, 120));
+    await settleBackgroundWrites(store);
     assert.deepEqual(store.load("pane-again", "raw-pty"), checkpoint("same"));
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
