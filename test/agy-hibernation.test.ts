@@ -459,9 +459,13 @@ test("transcriptAwaitsAgyResponse reads only the transcript tail", async () => {
 test("real /proc checks find and re-verify only the pane's own agy process", { skip: process.platform !== "linux" }, async () => {
   const dir = privateTempDirectory(path.join(os.tmpdir(), "wmux-agy-proc-"));
   const agyPath = path.join(dir, "agy");
-  fs.symlinkSync(fs.realpathSync("/bin/sleep"), agyPath);
+  // Node stands in for agy because it ignores its invoked name; multicall
+  // coreutils builds (such as uutils sleep) refuse to run under another name.
+  fs.symlinkSync(fs.realpathSync(process.execPath), agyPath);
   // The trailing command keeps sh from exec-ing agy, so sh plays the pane shell.
-  const shell = spawn("/bin/sh", ["-c", `"${agyPath}" 30; :`], { stdio: ["ignore", "ignore", "pipe"] });
+  const shell = spawn("/bin/sh", ["-c", `"${agyPath}" -e "setTimeout(() => {}, 30000)"; :`], {
+    stdio: ["ignore", "ignore", "pipe"],
+  });
   let shellStderr = "";
   shell.stderr.on("data", (chunk: Buffer) => { shellStderr += chunk.toString(); });
   let shellExit: string | undefined;
@@ -473,22 +477,7 @@ test("real /proc checks find and re-verify only the pane's own agy process", { s
       await new Promise((resolve) => setTimeout(resolve, 20));
       agy = await defaultFindDirectAgyChild(shell.pid);
     }
-    const describeShell = (): string => {
-      const read = (file: string): string => {
-        try { return fs.readFileSync(file, "utf8").replaceAll("\0", " ").trim(); } catch (error) { return String(error); }
-      };
-      return [
-        `exit=${shellExit ?? "running"}`,
-        `stderr=${JSON.stringify(shellStderr)}`,
-        `stat=${read(`/proc/${shell.pid}/stat`)}`,
-        `children=${read(`/proc/${shell.pid}/task/${shell.pid}/children`)}`,
-        `target=${fs.readlinkSync(agyPath)}`,
-        `childStats=${read(`/proc/${shell.pid}/task/${shell.pid}/children`).split(/\s+/).filter(Boolean)
-          .map((pid) => read(`/proc/${pid}/stat`)).join(" | ")}`,
-        `mounts=${read("/proc/self/mountinfo").split("\n").filter((line) => / \/tmp | \/ /.test(line)).join(" | ")}`,
-      ].join("; ");
-    };
-    assert.ok(agy, `agy child should be discovered under the pane shell (${describeShell()})`);
+    assert.ok(agy, `agy child should be discovered under the pane shell (exit=${shellExit ?? "running"}, stderr=${JSON.stringify(shellStderr)})`);
     assert.equal(defaultVerifyAgyProcess(agy, shell.pid), true);
     assert.equal(defaultVerifyAgyProcess(agy, 1), false, "a different pane shell must not match");
     assert.equal(defaultVerifyAgyProcess({ ...agy, startTime: "1" }, shell.pid), false, "a reused PID must not match");
