@@ -194,6 +194,13 @@ export class TerminalCheckpointStore {
     this.flush();
   }
 
+  /** Resolves once every background checkpoint write started so far has settled. */
+  async whenIdle(): Promise<void> {
+    while (this.asyncChains.size > 0) {
+      await Promise.all(this.asyncChains.values());
+    }
+  }
+
   private flushPane(paneId: string): void {
     const pending = this.pending.get(paneId);
     if (!pending) return;
