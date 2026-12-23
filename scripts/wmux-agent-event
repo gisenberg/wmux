@@ -209,8 +209,43 @@ def post_json(url, payload):
         headers={"content-type": "application/json", **_wmux_auth_headers()},
         method="POST",
     )
-    with urllib.request.urlopen(request, timeout=15):
-        pass
+    with urllib.request.urlopen(request, timeout=15) as response:
+        raw = response.read(8 * 1024 * 1024).decode("utf-8", errors="replace").strip()
+        if not raw:
+            return {}
+        try:
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, dict) else {}
+        except json.JSONDecodeError:
+            return {}
+
+
+_WMUX_TMUX_SESSION_PANE_RE = re.compile(r"^wmux_(pane_[A-Za-z0-9._-]+)$")
+
+
+def resolve_tmux_session_pane_id():
+    if not os.environ.get("TMUX"):
+        return ""
+    cmd = ["tmux", "display-message"]
+    tmux_pane = os.environ.get("TMUX_PANE", "").strip()
+    if tmux_pane:
+        cmd.extend(["-t", tmux_pane])
+    cmd.extend(["-p", "#S"])
+    try:
+        completed = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=1,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if completed.returncode != 0:
+        return ""
+    session_name = (completed.stdout or "").strip()
+    match = _WMUX_TMUX_SESSION_PANE_RE.match(session_name)
+    return match.group(1) if match else ""
 
 
 _AGY_CONVERSATION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -1743,6 +1778,19 @@ def main():
     explicit_url = args.url if any(arg == "--url" or arg.startswith("--url=") for arg in sys.argv[1:]) else ""
     target_url = args.url
 
+    explicit_pane_or_ws = any(
+        arg in ("--pane", "--workspace") or arg.startswith("--pane=") or arg.startswith("--workspace=")
+        for arg in sys.argv[1:]
+    )
+    if not explicit_pane_or_ws:
+        tmux_pane_id = resolve_tmux_session_pane_id()
+        if tmux_pane_id and args.pane != tmux_pane_id:
+            # Guard against stale WMUX_* environment inherited from tmux global env
+            # (e.g. sessions restored by tmux-resurrect/continuum after a reboot).
+            args.pane = tmux_pane_id
+            args.workspace = ""
+            args.tab = ""
+
     hook_event = ""
 
     def finish(code=0):
@@ -1812,7 +1860,9 @@ def main():
                 return finish(0)
         elif is_agy_subagent_in_transcript(agy_transcript_path):
             return finish(0)
+        agy_title_sync_done = False
         if args.workspace and args.tab and args.pane:
+            agy_title_sync_done = True
             if not args.no_title and agy_native_title is not None:
                 try:
                     post_auto_title(target_url, args.workspace, args.tab, args.pane, agy_native_title)
@@ -2113,10 +2163,33 @@ def main():
     # Event delivery is telemetry; a down/unauthenticated server must never
     # fail the agent hook that invoked us (Claude/Codex/Antigravity surface
     # non-zero hook exits as errors and may block the prompt).
+    post_response = {}
     try:
-        post_json(target_url, payload)
+        post_response = post_json(target_url, payload)
     except Exception as error:  # noqa: BLE001
         print(f"wmux-agent-event: delivery failed: {error}", file=sys.stderr)
+
+    if args.agy_hook and not agy_title_sync_done and args.pane and isinstance(post_response, dict):
+        resolved_event = post_response.get("agentEvent")
+        if isinstance(resolved_event, dict) and resolved_event.get("paneId") == args.pane:
+            resolved_ws = str(resolved_event.get("workspaceId") or "").strip()
+            resolved_tab = str(resolved_event.get("tabId") or "").strip()
+            if resolved_ws and resolved_tab:
+                if not args.no_title and agy_native_title is not None:
+                    try:
+                        post_auto_title(target_url, resolved_ws, resolved_tab, args.pane, agy_native_title)
+                    except Exception as error:  # noqa: BLE001
+                        print(f"wmux-agent-event: auto-title failed: {error}", file=sys.stderr)
+                if conversation_id and _wmux_env("WMUX_AGY_OBSERVER_DISABLE") != "1":
+                    launch_agy_name_observer(
+                        explicit_url,
+                        resolved_ws,
+                        resolved_tab,
+                        args.pane,
+                        conversation_id,
+                        app_data_dir,
+                        ls_address,
+                    )
     return finish(0)
 
 

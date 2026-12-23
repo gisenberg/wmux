@@ -231,6 +231,7 @@ export interface AgyHibernationDeps {
   ) => Promise<AgyBackgroundTaskState>;
   sendSignal?: (pid: number, signal: NodeJS.Signals) => boolean;
   isProcessAlive?: (pid: number, startTime?: string) => boolean;
+  readShellPaneEnvId?: (shellPid: number) => string | null;
   sendTmuxResume?: (sessionName: string, command: string) => Promise<boolean>;
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
@@ -881,6 +882,21 @@ const defaultIsProcessAlive = (pid: number, startTime?: string): boolean => {
   }
 };
 
+const defaultReadShellPaneEnvId = (shellPid: number): string | null => {
+  if (process.platform !== "linux" || !fs.existsSync("/proc")) return null;
+  try {
+    const raw = fs.readFileSync(`/proc/${shellPid}/environ`);
+    for (const entry of raw.toString("utf8").split("\0")) {
+      if (entry.startsWith("WMUX_PANE_ID=")) {
+        return entry.slice("WMUX_PANE_ID=".length).trim();
+      }
+    }
+    return "";
+  } catch {
+    return null;
+  }
+};
+
 const defaultSendTmuxResume = async (sessionName: string, command: string): Promise<boolean> => {
   // Discard any half-typed command line so the resume runs alone.
   const cleared = await execFileAsync("tmux", ["send-keys", "-t", sessionName, "C-e", "C-u"], 3_000);
@@ -924,6 +940,7 @@ export class AgyHibernationService {
   ) => Promise<AgyBackgroundTaskState>;
   private readonly sendSignal: (pid: number, signal: NodeJS.Signals) => boolean;
   private readonly isProcessAlive: (pid: number, startTime?: string) => boolean;
+  private readonly readShellPaneEnvId: (shellPid: number) => string | null;
   private readonly sendTmuxResume: (sessionName: string, command: string) => Promise<boolean>;
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly now: () => number;
@@ -957,6 +974,7 @@ export class AgyHibernationService {
     this.inspectBackgroundTasks = deps.inspectBackgroundTasks ?? inspectAgyBackgroundTasks;
     this.sendSignal = deps.sendSignal ?? defaultSendSignal;
     this.isProcessAlive = deps.isProcessAlive ?? defaultIsProcessAlive;
+    this.readShellPaneEnvId = deps.readShellPaneEnvId ?? defaultReadShellPaneEnvId;
     this.sendTmuxResume = deps.sendTmuxResume ?? defaultSendTmuxResume;
     this.sleep = deps.sleep ?? defaultSleep;
     this.now = deps.now ?? (() => Date.now());
@@ -1243,10 +1261,16 @@ export class AgyHibernationService {
         };
       }
 
-      const sent = await this.sendTmuxResume(
-        sessionName,
-        `agy --resume ${hibernated.conversationId}`,
-      );
+      const shellPaneEnvId = this.readShellPaneEnvId(tmuxInfo.panePid);
+      const envNeedsRepair = shellPaneEnvId !== null && shellPaneEnvId !== paneId;
+      const safeEnvIds =
+        AGY_CONVERSATION_ID_RE.test(paneId)
+        && AGY_CONVERSATION_ID_RE.test(context.workspace.id)
+        && AGY_CONVERSATION_ID_RE.test(context.tab.id);
+      const resumeCommand = envNeedsRepair && safeEnvIds
+        ? `export WMUX_PANE_ID=${paneId} WMUX_WORKSPACE_ID=${context.workspace.id} WMUX_TAB_ID=${context.tab.id} && agy --resume ${hibernated.conversationId}`
+        : `agy --resume ${hibernated.conversationId}`;
+      const sent = await this.sendTmuxResume(sessionName, resumeCommand);
       if (!sent) {
         return { resumed: false, reason: "send_failed" };
       }

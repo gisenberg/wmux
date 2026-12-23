@@ -29,6 +29,8 @@ const agentEventEnv = (home: string, values: NodeJS.ProcessEnv = {}): NodeJS.Pro
     "WMUX_WORKSPACE_ID",
     "WMUX_TAB_ID",
     "WMUX_PANE_ID",
+    "TMUX",
+    "TMUX_PANE",
     "WMUX_AGY_OBSERVER_RUNTIME_DIR",
     "WMUX_AGY_OBSERVER_DISABLE",
     "ANTIGRAVITY_LS_ADDRESS",
@@ -1937,6 +1939,97 @@ test("Antigravity (agy) hook emits heartbeatActive when idle with active schedul
     for (const file of fs.readdirSync(observerDir)) {
       if (file.endsWith(".json") || file.endsWith(".idle")) fs.rmSync(path.join(observerDir, file), { force: true });
     }
+    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("wmux-agent-event overrides stale WMUX_* env from the live wmux tmux session name", { skip: process.platform === "win32" }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wmux-tmux-identity-"));
+  const binDir = path.join(dir, "bin");
+  const appDataDir = path.join(dir, "antigravity-cli");
+  const annotationsDir = path.join(appDataDir, "annotations");
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.mkdirSync(annotationsDir, { recursive: true });
+
+  const convId = "conv-real-tmux-123";
+  fs.writeFileSync(
+    path.join(annotationsDir, `${convId}.pbtxt`),
+    'title: "Big Ginger Racing"\n',
+  );
+
+  // Fake tmux binary returning the real session name for this pane.
+  const fakeTmux = path.join(binDir, "tmux");
+  fs.writeFileSync(fakeTmux, "#!/bin/sh\necho wmux_pane_real_999\n", { mode: 0o755 });
+
+  const postedEvents: Array<Record<string, unknown>> = [];
+  const postedTitles: Array<{ url: string; body: Record<string, unknown> }> = [];
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", () => {
+      const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+      if (req.url === "/api/agent-events") {
+        postedEvents.push(parsed);
+        res.writeHead(201, { "content-type": "application/json" });
+        res.end(JSON.stringify({
+          agentEvent: {
+            paneId: "pane_real_999",
+            workspaceId: "ws_real_999",
+            tabId: "tab_real_999",
+          },
+          // Large state payload (>256 KiB) ensures post_json does not truncate before parsing.
+          state: { padding: "x".repeat(320 * 1024) },
+        }));
+        return;
+      }
+      if (req.url?.includes("/auto-title")) {
+        postedTitles.push({ url: req.url, body: parsed });
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ workspaceApplied: true }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+  });
+
+  try {
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+
+    await runAgentEvent(
+      ["--url", `http://127.0.0.1:${address.port}`, "--agent", "agy", "--agy-hook"],
+      {
+        HOME: dir,
+        PATH: `${binDir}:${process.env.PATH ?? ""}`,
+        TMUX: "/tmp/tmux-1000/default,1234,0",
+        TMUX_PANE: "%9",
+        WMUX_PANE_ID: "pane_poisoned_000",
+        WMUX_WORKSPACE_ID: "ws_poisoned_000",
+        WMUX_TAB_ID: "tab_poisoned_000",
+        WMUX_AGY_OBSERVER_DISABLE: "1",
+        ANTIGRAVITY_APP_DATA_DIR: appDataDir,
+        HOOK_INPUT: JSON.stringify({
+          hookEventName: "PreInvocation",
+          conversationId: convId,
+        }),
+      },
+    );
+
+    assert.equal(postedEvents.length, 1);
+    assert.equal(postedEvents[0]!.paneId, "pane_real_999");
+    assert.equal(postedEvents[0]!.workspaceId, undefined);
+    assert.equal(postedEvents[0]!.tabId, undefined);
+
+    // Auto-title must ONLY be posted to the authoritative server-resolved workspace, never ws_poisoned_000!
+    assert.equal(postedTitles.length, 1);
+    assert.equal(postedTitles[0]!.url, "/api/workspaces/ws_real_999/auto-title");
+    assert.equal(postedTitles[0]!.body.paneId, "pane_real_999");
+    assert.equal(postedTitles[0]!.body.tabId, "tab_real_999");
+    assert.equal(postedTitles[0]!.body.title, "Big Ginger Racing");
+  } finally {
     await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
     fs.rmSync(dir, { recursive: true, force: true });
   }

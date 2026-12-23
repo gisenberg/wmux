@@ -298,6 +298,7 @@ test("resumePane sends agy --resume, skips when already running, and agent event
     const sentCommands: Array<{ session: string; command: string }> = [];
     const service = new AgyHibernationService(state, settings, () => localMachines, idleDeps({
       findDirectAgyChild: async () => null,
+      readShellPaneEnvId: () => paneId,
       sendTmuxResume: async (session, command) => {
         sentCommands.push({ session, command });
         return true;
@@ -309,6 +310,26 @@ test("resumePane sends agy --resume, skips when already running, and agent event
     assert.equal(sentCommands.length, 1);
     assert.equal(sentCommands[0].command, "agy --resume conv-resume-99");
     assert.equal(state.findPane(paneId)?.hibernatedAgy, undefined);
+
+    // When a tmux shell has a stale/mismatched WMUX_PANE_ID (e.g. tmux-resurrect),
+    // resumePane repairs WMUX_PANE_ID/WMUX_WORKSPACE_ID/WMUX_TAB_ID before launching agy.
+    state.setPaneHibernatedAgy(paneId, {
+      conversationId: "conv-resume-99",
+      hibernatedAt: "2026-12-18T14:02:00.000Z",
+    });
+    const repairCommands: string[] = [];
+    const repairService = new AgyHibernationService(state, settings, () => localMachines, idleDeps({
+      findDirectAgyChild: async () => null,
+      readShellPaneEnvId: () => "pane_stale_other",
+      sendTmuxResume: async (_session, command) => {
+        repairCommands.push(command);
+        return true;
+      },
+    }));
+    const repaired = await repairService.resumePane(paneId);
+    assert.deepEqual(repaired, { resumed: true, conversationId: "conv-resume-99" });
+    assert.equal(repairCommands.length, 1);
+    assert.match(repairCommands[0]!, new RegExp(`^export WMUX_PANE_ID=${paneId} WMUX_WORKSPACE_ID=ws_.* WMUX_TAB_ID=tab_.* && agy --resume conv-resume-99$`));
 
     // Already-running agy skips send-keys and clears metadata
     state.setPaneHibernatedAgy(paneId, {
