@@ -835,6 +835,7 @@ unset -f __wmux_stage_agent_input_v1;`
     `tmux set-option -t ${tmuxTarget} status off >/dev/null 2>&1 || true`,
     `tmux set-option -t ${tmuxTarget} mouse off >/dev/null 2>&1 || true`,
     `tmux set-option -t ${tmuxTarget} allow-passthrough on >/dev/null 2>&1 || true`,
+    `tmux show-options -s terminal-features 2>/dev/null | grep -Fq 'xterm*:hyperlinks' || tmux set-option -as terminal-features ',xterm*:hyperlinks' >/dev/null 2>&1 || true`,
     `tmux set-option -s user-keys[99] ${shellQuote("\\033[9000\\;")} >/dev/null 2>&1 || true`,
     `tmux bind-key -n User99 send-keys Escape ${shellQuote("[9000\\;")} >/dev/null 2>&1 || true`,
     `tmux has-session -t ${tmuxTarget} 2>/dev/null && { ${reportBackend("tmux")} exec ${tmuxAttachCommand}; }`,
