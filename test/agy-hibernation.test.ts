@@ -461,15 +461,34 @@ test("real /proc checks find and re-verify only the pane's own agy process", { s
   const agyPath = path.join(dir, "agy");
   fs.symlinkSync(fs.realpathSync("/bin/sleep"), agyPath);
   // The trailing command keeps sh from exec-ing agy, so sh plays the pane shell.
-  const shell = spawn("/bin/sh", ["-c", `"${agyPath}" 30; :`], { stdio: "ignore" });
+  const shell = spawn("/bin/sh", ["-c", `"${agyPath}" 30; :`], { stdio: ["ignore", "ignore", "pipe"] });
+  let shellStderr = "";
+  shell.stderr.on("data", (chunk: Buffer) => { shellStderr += chunk.toString(); });
+  let shellExit: string | undefined;
+  shell.on("exit", (code, signal) => { shellExit = `code=${code} signal=${signal}`; });
   try {
     assert.ok(shell.pid);
     let agy = await defaultFindDirectAgyChild(shell.pid);
-    for (let attempt = 0; !agy && attempt < 50; attempt += 1) {
+    for (let attempt = 0; !agy && shellExit === undefined && attempt < 250; attempt += 1) {
       await new Promise((resolve) => setTimeout(resolve, 20));
       agy = await defaultFindDirectAgyChild(shell.pid);
     }
-    assert.ok(agy, "agy child should be discovered under the pane shell");
+    const describeShell = (): string => {
+      const read = (file: string): string => {
+        try { return fs.readFileSync(file, "utf8").replaceAll("\0", " ").trim(); } catch (error) { return String(error); }
+      };
+      return [
+        `exit=${shellExit ?? "running"}`,
+        `stderr=${JSON.stringify(shellStderr)}`,
+        `stat=${read(`/proc/${shell.pid}/stat`)}`,
+        `children=${read(`/proc/${shell.pid}/task/${shell.pid}/children`)}`,
+        `target=${fs.readlinkSync(agyPath)}`,
+        `childStats=${read(`/proc/${shell.pid}/task/${shell.pid}/children`).split(/\s+/).filter(Boolean)
+          .map((pid) => read(`/proc/${pid}/stat`)).join(" | ")}`,
+        `mounts=${read("/proc/self/mountinfo").split("\n").filter((line) => / \/tmp | \/ /.test(line)).join(" | ")}`,
+      ].join("; ");
+    };
+    assert.ok(agy, `agy child should be discovered under the pane shell (${describeShell()})`);
     assert.equal(defaultVerifyAgyProcess(agy, shell.pid), true);
     assert.equal(defaultVerifyAgyProcess(agy, 1), false, "a different pane shell must not match");
     assert.equal(defaultVerifyAgyProcess({ ...agy, startTime: "1" }, shell.pid), false, "a reused PID must not match");
