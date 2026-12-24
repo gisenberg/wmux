@@ -278,3 +278,130 @@ test("switches sidebar host grouping without reloading on desktop and mobile Chr
   if (primaryFailure) throw primaryFailure;
   if (cleanupFailures.length) throw new Error(`sidebar host grouping cleanup failed: ${cleanupFailures.join("; ")}`);
 });
+
+test("creating a workspace or tab with [+] focuses the new terminal for immediate typing", async ({ page, request, waitForTerminalOutput }, testInfo) => {
+  test.skip(testInfo.project.name !== "chromium", "desktop terminal auto-focus coverage");
+  test.setTimeout(60_000);
+  const createdIds: string[] = [];
+  let originalSettings: Record<string, unknown> | undefined;
+
+  const listWorkspaces = async (): Promise<E2eWorkspace[]> => {
+    const response = await request.get("/api/bootstrap");
+    expect(response.ok()).toBeTruthy();
+    return (await response.json() as { workspaces: E2eWorkspace[] }).workspaces;
+  };
+
+  try {
+    const before = await request.get("/api/bootstrap");
+    expect(before.ok()).toBeTruthy();
+    originalSettings = (await before.json() as { settings: Record<string, unknown> }).settings;
+
+    // 1. Global sidebar mode: clicking [+] moves focus from the sidebar button into the new terminal.
+    expect((await request.post("/api/settings", { data: { groupSidebarSessionsByHost: false } })).ok()).toBeTruthy();
+    await page.goto("/");
+    await awaitAppShell(page);
+
+    const beforeGlobal = new Set((await listWorkspaces()).map((workspace) => workspace.id));
+    const sidebar = page.locator("#wmux-sidebar");
+    const globalCreateButton = sidebar.getByRole("button", { name: /^Create agent session on Local/ });
+    await expect(globalCreateButton).toBeEnabled();
+    await globalCreateButton.click();
+
+    let createdGlobal: E2eWorkspace | undefined;
+    await expect.poll(async () => {
+      const next = (await listWorkspaces()).find((workspace) => !beforeGlobal.has(workspace.id));
+      if (next) {
+        createdGlobal = next;
+        if (!createdIds.includes(next.id)) createdIds.push(next.id);
+      }
+      return Boolean(next);
+    }).toBe(true);
+    expect(createdGlobal).toBeTruthy();
+
+    const activeTerminalInput = page.locator(".layout-cache-item.active .terminal-pane.active .terminal-host textarea");
+    await expect(activeTerminalInput).toBeFocused({ timeout: 15_000 });
+    await expect(globalCreateButton).not.toBeFocused();
+
+    const globalMarker = `WMUX_NEW_WS_FOCUS_${Date.now()}`;
+    await page.keyboard.type(`echo ${globalMarker}`);
+    await page.keyboard.press("Enter");
+    await waitForTerminalOutput(createdGlobal!.tabs[0]!.panes[0]!.id, globalMarker);
+
+    // 2. Topbar [+] button: creating a new tab also focuses the new tab's terminal.
+    const tabCountBefore = createdGlobal!.tabs.length;
+    const newTabButton = page.locator('header[aria-label="Session toolbar"]').getByRole("button", { name: /^New on / });
+    await expect(newTabButton).toBeEnabled();
+    await newTabButton.click();
+
+    let newTabPaneId: string | undefined;
+    await expect.poll(async () => {
+      const updated = (await listWorkspaces()).find((workspace) => workspace.id === createdGlobal!.id);
+      if (updated && updated.tabs.length > tabCountBefore) {
+        const addedTab = updated.tabs[updated.tabs.length - 1];
+        newTabPaneId = addedTab?.panes[0]?.id;
+      }
+      return Boolean(newTabPaneId);
+    }).toBe(true);
+
+    await expect(activeTerminalInput).toBeFocused({ timeout: 15_000 });
+    await expect(newTabButton).not.toBeFocused();
+    const tabMarker = `WMUX_NEW_TAB_FOCUS_${Date.now()}`;
+    await page.keyboard.type(`echo ${tabMarker}`);
+    await page.keyboard.press("Enter");
+    await waitForTerminalOutput(newTabPaneId!, tabMarker);
+
+    // 3. Host-grouped sidebar mode: clicking the canvas [+] button focuses the new terminal.
+    expect((await request.post("/api/settings", { data: { groupSidebarSessionsByHost: true } })).ok()).toBeTruthy();
+    await page.reload();
+    await awaitAppShell(page);
+
+    const beforeGrouped = new Set((await listWorkspaces()).map((workspace) => workspace.id));
+    const hostButton = sidebar.getByRole("navigation", { name: "Hosts" }).getByRole("button", { name: /^Local,/ });
+    await hostButton.focus();
+    await expect(hostButton).toBeFocused();
+
+    const canvas = sidebar.locator("canvas.open-tui-canvas");
+    const canvasBox = await canvas.boundingBox();
+    expect(canvasBox).toBeTruthy();
+    const hostBox = await hostButton.boundingBox();
+    expect(hostBox).toBeTruthy();
+    // The HOSTS header row sits immediately above the first host row; sweep right-to-left for the canvas [+] title.
+    const headerY = hostBox!.y - Math.max(8, hostBox!.height / 4);
+    let clickedCanvasCreate = false;
+    for (let x = canvasBox!.x + canvasBox!.width - 12; x > canvasBox!.x + 40; x -= 6) {
+      await page.mouse.move(x, headerY);
+      const title = await canvas.getAttribute("title");
+      if (title?.startsWith("New agent session on ")) {
+        await page.mouse.click(x, headerY);
+        clickedCanvasCreate = true;
+        break;
+      }
+    }
+    expect(clickedCanvasCreate).toBe(true);
+
+    let createdGrouped: E2eWorkspace | undefined;
+    await expect.poll(async () => {
+      const next = (await listWorkspaces()).find((workspace) => !beforeGrouped.has(workspace.id));
+      if (next) {
+        createdGrouped = next;
+        if (!createdIds.includes(next.id)) createdIds.push(next.id);
+      }
+      return Boolean(next);
+    }).toBe(true);
+    expect(createdGrouped).toBeTruthy();
+
+    await expect(activeTerminalInput).toBeFocused({ timeout: 15_000 });
+    await expect(hostButton).not.toBeFocused();
+    const groupedMarker = `WMUX_GROUPED_WS_FOCUS_${Date.now()}`;
+    await page.keyboard.type(`echo ${groupedMarker}`);
+    await page.keyboard.press("Enter");
+    await waitForTerminalOutput(createdGrouped!.tabs[0]!.panes[0]!.id, groupedMarker);
+  } finally {
+    for (const workspaceId of createdIds.reverse()) {
+      await request.delete(`/api/workspaces/${workspaceId}`).catch(() => undefined);
+    }
+    if (originalSettings) {
+      await request.post("/api/settings", { data: originalSettings }).catch(() => undefined);
+    }
+  }
+});

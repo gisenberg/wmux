@@ -1516,7 +1516,7 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
       ) {
         appliedFocusSignalRef.current = focusSignalRef.current;
         requestAnimationFrame(() => {
-          if (!modalOwnsFocus()) term.focus();
+          if (!cancelled && activeRef.current && !modalOwnsFocus()) term.focus();
         });
       }
       await waitForVisibleBox(containerRef.current);
@@ -2127,7 +2127,7 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
     requestAnimationFrame(() => {
       const foreground = isForegroundTerminal(activeRef.current);
       fitAddonRef.current?.setForeground(foreground);
-      if (active && focusSignal > appliedFocusSignalRef.current) {
+      if (activeRef.current && focusSignal > appliedFocusSignalRef.current) {
         appliedFocusSignalRef.current = focusSignal;
         if (!modalOwnsFocus()) term.focus();
       }
