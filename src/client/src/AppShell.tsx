@@ -1417,7 +1417,9 @@ export function AppShell() {
       const response = await api.createWorkspace(machineId, activePane?.id, ids);
       finishOptimisticCreation(creation);
       await refresh(response.state);
-      activateWorkspaceTab(response.workspace.id, response.workspace.activeTabId);
+      activateWorkspaceTab(response.workspace.id, response.workspace.activeTabId, {
+        focusTerminal: !mobileViewport.isMobile,
+      });
       if (mobileViewport.isMobile) collapseSidebar();
     } catch (error) {
       finishOptimisticCreation(creation);
@@ -1484,7 +1486,9 @@ export function AppShell() {
       const response = await api.createTab(activeWorkspace.id, machineId, activePane?.id, ids);
       finishOptimisticCreation(creation);
       await refresh(response.state);
-      activateWorkspaceTab(activeWorkspace.id, response.tab.id);
+      activateWorkspaceTab(activeWorkspace.id, response.tab.id, {
+        focusTerminal: !mobileViewport.isMobile,
+      });
       if (mobileViewport.isMobile) collapseSidebar();
     } catch (error) {
       finishOptimisticCreation(creation);
