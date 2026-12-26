@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { EventEmitter } from "node:events";
 import { z } from "zod";
+import { DurableFileWriter } from "./durable-file.js";
 import type { WmuxSettings } from "./types.js";
 import {
   AGY_AUTO_HIBERNATE_HOURS,
@@ -52,6 +53,9 @@ export const defaultSettings: WmuxSettings = {
 
 export class SettingsStore extends EventEmitter {
   private settings: WmuxSettings;
+  // The newest settings known to be on disk, restored when a later write fails.
+  private persisted: WmuxSettings;
+  private readonly writer: DurableFileWriter;
   private readonly defaults: WmuxSettings;
 
   constructor(
@@ -63,8 +67,10 @@ export class SettingsStore extends EventEmitter {
       ...defaultSettings,
       terminalFontSize: clampFontSize(configuredDefaults.terminalFontSize),
     };
+    this.writer = new DurableFileWriter(filePath, { backupPath: this.backupPath() });
     this.settings = this.load();
-    this.save(false);
+    this.writer.writeSync(this.serialize(this.settings));
+    this.persisted = this.settings;
   }
 
   snapshot(): WmuxSettings {
@@ -75,8 +81,13 @@ export class SettingsStore extends EventEmitter {
     return structuredClone(this.defaults);
   }
 
-  update(input: Partial<WmuxSettings>): WmuxSettings {
-    this.settings = normalizeSettings({
+  /**
+   * Applies the change in memory at once, then resolves after it is durable.
+   * The disk write runs in the background, so a slow fsync never stalls the
+   * event loop; a failed write restores the last durable settings.
+   */
+  async update(input: Partial<WmuxSettings>): Promise<WmuxSettings> {
+    const next = normalizeSettings({
       terminalFontSize: input.terminalFontSize ?? this.settings.terminalFontSize,
       terminalScrollbackRows: input.terminalScrollbackRows ?? this.settings.terminalScrollbackRows,
       colorScheme: input.colorScheme ?? this.settings.colorScheme,
@@ -90,32 +101,30 @@ export class SettingsStore extends EventEmitter {
       collapsedWorkspaceIds: input.collapsedWorkspaceIds ?? this.settings.collapsedWorkspaceIds,
       favoriteWorkspaceIds: input.favoriteWorkspaceIds ?? this.settings.favoriteWorkspaceIds,
     }, this.defaults.terminalFontSize);
-    this.save(true);
+    this.settings = next;
+    let written: WmuxSettings | undefined;
+    try {
+      await this.writer.write(() => {
+        written = this.settings;
+        return this.serialize(written);
+      });
+    } catch (error) {
+      // Roll back unless a later update already replaced this one; that update reports its own outcome.
+      if (this.settings === next) this.settings = this.persisted;
+      throw error;
+    }
+    if (written) this.persisted = written;
+    this.emit("change");
     return this.snapshot();
   }
 
-  save(emitChange = true): void {
-    fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
-    const tempPath = `${this.filePath}.tmp`;
-    try {
-      const handle = fs.openSync(tempPath, "w", 0o600);
-      try {
-        fs.writeFileSync(handle, JSON.stringify({ schemaVersion: CURRENT_SETTINGS_SCHEMA_VERSION, ...this.settings }, null, 2));
-        fs.fsyncSync(handle);
-      } finally {
-        fs.closeSync(handle);
-      }
-      fs.chmodSync(tempPath, 0o600);
-      if (fs.existsSync(this.filePath)) {
-        fs.copyFileSync(this.filePath, this.backupPath());
-        fs.chmodSync(this.backupPath(), 0o600);
-      }
-      fs.renameSync(tempPath, this.filePath);
-    } catch (error) {
-      fs.rmSync(tempPath, { force: true });
-      throw error;
-    }
-    if (emitChange) this.emit("change");
+  /** Resolves once no background settings write is queued or in flight. */
+  whenPersistenceIdle(): Promise<void> {
+    return this.writer.whenIdle();
+  }
+
+  private serialize(settings: WmuxSettings): string {
+    return JSON.stringify({ schemaVersion: CURRENT_SETTINGS_SCHEMA_VERSION, ...settings }, null, 2);
   }
 
   private load(): WmuxSettings {

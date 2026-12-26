@@ -10,6 +10,7 @@ import type {
   DelegationState,
   WorkingTreeSnapshot,
 } from "../shared/protocol.js";
+import { DurableFileWriter, WriteBehindFile, writeNewDurableFile } from "./durable-file.js";
 import { createId } from "./id.js";
 
 export const CURRENT_AGENT_TIMELINE_SCHEMA_VERSION = 1;
@@ -120,13 +121,41 @@ export class UnsupportedRepositorySnapshotVersionError extends Error {
 export class AgentTimelineStore extends EventEmitter {
   private sessions: AgentSessionTimeline[];
   private readonly archiveDirectory?: string;
+  // Timeline history is write-behind: the in-memory copy is authoritative, and
+  // a slow disk must never stall the agent events that append to it.
+  private readonly persistence?: WriteBehindFile;
+  private failureLogged = false;
 
   constructor(private readonly filePath?: string) {
     super();
     this.archiveDirectory = filePath
       ? path.join(path.dirname(filePath), "repository-snapshots")
       : undefined;
+    this.persistence = filePath
+      ? new WriteBehindFile(new DurableFileWriter(filePath, { backupPath: `${filePath}.bak` }), {
+        serialize: () => JSON.stringify({
+          schemaVersion: CURRENT_AGENT_TIMELINE_SCHEMA_VERSION,
+          sessions: this.sessions,
+        } satisfies TimelineEnvelope, null, 2),
+        onPersisted: () => { this.failureLogged = false; },
+        onFailure: (error) => {
+          if (this.failureLogged) return;
+          this.failureLogged = true;
+          console.error(`wmux: failed to persist agent timelines; retrying: ${(error as NodeJS.ErrnoException)?.code ?? "WRITE_FAILED"}`);
+        },
+      })
+      : undefined;
     this.sessions = this.load();
+  }
+
+  /** Resolves once no background timeline write is scheduled, queued, or in flight. */
+  whenPersistenceIdle(): Promise<void> {
+    return this.persistence?.whenIdle() ?? Promise.resolve();
+  }
+
+  /** Persist pending history synchronously, for shutdown. */
+  flush(): void {
+    this.persistence?.flushSync();
   }
 
   static persistent(
@@ -214,11 +243,12 @@ export class AgentTimelineStore extends EventEmitter {
     return structuredClone(session);
   }
 
-  archiveWorkingTreeSnapshot(
+  /** The archive is durable before the timeline entry that links to it exists. */
+  async archiveWorkingTreeSnapshot(
     paneId: string,
     snapshot: WorkingTreeSnapshot,
     capturedAt = new Date().toISOString(),
-  ): AgentTimelineSnapshotLink | undefined {
+  ): Promise<AgentTimelineSnapshotLink | undefined> {
     const session = this.sessions.find(
       (candidate) => candidate.paneId === paneId,
     );
@@ -232,7 +262,9 @@ export class AgentTimelineStore extends EventEmitter {
       complete: snapshot.complete,
       filesTouched: snapshot.files.map((file) => file.path).slice(0, 2_000),
     };
-    this.writeSnapshotArchive(id, capturedAt, snapshot);
+    await this.writeSnapshotArchive(id, capturedAt, snapshot);
+    // Retention may have removed the session while the archive was written.
+    if (!this.sessions.includes(session)) return undefined;
     const latest = session.entries.at(-1);
     const changed = this.appendEntry(session, {
       id: createId("timeline"),
@@ -336,7 +368,7 @@ export class AgentTimelineStore extends EventEmitter {
       this.sessions.splice(index, 1);
       this.sessions.unshift(session);
     }
-    this.writeToDisk();
+    this.persistence?.markDirty();
     this.emit("change");
   }
 
@@ -375,62 +407,18 @@ export class AgentTimelineStore extends EventEmitter {
     }
   }
 
-  private writeToDisk(): void {
-    if (!this.filePath) return;
-    const envelope: TimelineEnvelope = {
-      schemaVersion: CURRENT_AGENT_TIMELINE_SCHEMA_VERSION,
-      sessions: this.sessions,
-    };
-    fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
-    const temporaryPath = `${this.filePath}.tmp`;
-    try {
-      const handle = fs.openSync(temporaryPath, "w", 0o600);
-      try {
-        fs.writeFileSync(handle, JSON.stringify(envelope, null, 2));
-        fs.fsyncSync(handle);
-      } finally {
-        fs.closeSync(handle);
-      }
-      fs.chmodSync(temporaryPath, 0o600);
-      if (fs.existsSync(this.filePath)) {
-        fs.copyFileSync(this.filePath, `${this.filePath}.bak`);
-        fs.chmodSync(`${this.filePath}.bak`, 0o600);
-      }
-      fs.renameSync(temporaryPath, this.filePath);
-    } catch (error) {
-      fs.rmSync(temporaryPath, { force: true });
-      throw error;
-    }
-  }
-
-  private writeSnapshotArchive(
+  private async writeSnapshotArchive(
     id: string,
     capturedAt: string,
     snapshot: WorkingTreeSnapshot,
-  ): void {
+  ): Promise<void> {
     if (!this.archiveDirectory) return;
-    fs.mkdirSync(this.archiveDirectory, { recursive: true });
-    const archivePath = path.join(this.archiveDirectory, `${id}.json`);
-    const temporaryPath = `${archivePath}.tmp`;
-    try {
-      const handle = fs.openSync(temporaryPath, "wx", 0o600);
-      try {
-        fs.writeFileSync(handle, JSON.stringify({
-          schemaVersion: CURRENT_REPOSITORY_SNAPSHOT_SCHEMA_VERSION,
-          id,
-          capturedAt,
-          snapshot,
-        }, null, 2));
-        fs.fsyncSync(handle);
-      } finally {
-        fs.closeSync(handle);
-      }
-      fs.chmodSync(temporaryPath, 0o600);
-      fs.renameSync(temporaryPath, archivePath);
-    } catch (error) {
-      fs.rmSync(temporaryPath, { force: true });
-      throw error;
-    }
+    await writeNewDurableFile(path.join(this.archiveDirectory, `${id}.json`), JSON.stringify({
+      schemaVersion: CURRENT_REPOSITORY_SNAPSHOT_SCHEMA_VERSION,
+      id,
+      capturedAt,
+      snapshot,
+    }, null, 2));
   }
 
   private quarantine(filePath: string): void {

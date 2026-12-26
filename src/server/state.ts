@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { EventEmitter } from "node:events";
+import { DurableFileWriter, WriteBehindFile, type WriteBehindHealth } from "./durable-file.js";
 import { createId } from "./id.js";
 import { boundTitle } from "../shared/title.js";
 import {
@@ -131,7 +132,9 @@ export const autoTitleOwnership = (
 // Terminal title/cwd updates stream from the PTY constantly, so persistence is
 // debounced: mutations mark the store dirty and emit "change" immediately (so
 // the UI stays live), and the actual disk write is coalesced onto this trailing
-// window. flush() forces a synchronous write for shutdown/tests.
+// window. That write runs in the background so a slow disk never stalls the
+// event loop; flush() forces a synchronous write for startup, shutdown, and
+// callers that must be durable before continuing.
 const WRITE_DEBOUNCE_MS = 150;
 
 export class WorkspaceDepthError extends Error {
@@ -141,20 +144,27 @@ export class WorkspaceDepthError extends Error {
 
 export class StateStore extends EventEmitter {
   private state: PersistedState;
-  private writeTimer: ReturnType<typeof setTimeout> | null = null;
-  private dirty = false;
   private replaceBackupOnFlush = false;
-  private persistenceFailures = 0;
-  private persistenceErrorCode?: string;
-  private lastPersistedAt?: string;
+  private readonly persistence: WriteBehindFile;
 
   constructor(
     machines: MachineConfig[],
     private readonly filePath: string = process.env.WMUX_STATE_PATH ?? defaultPath(),
   ) {
     super();
+    this.persistence = new WriteBehindFile(
+      new DurableFileWriter(filePath, { backupPath: this.backupPath(), directoryMode: 0o700 }),
+      {
+        serialize: () => JSON.stringify(this.state, null, 2),
+        writeOptions: () => ({ replaceBackup: this.replaceBackupOnFlush }),
+        debounceMs: WRITE_DEBOUNCE_MS,
+        onPersisted: (options) => { if (options.replaceBackup) this.replaceBackupOnFlush = false; },
+        // Never publish filesystem paths, serialized state, or credentials.
+        onFailure: () => this.emit("persistence-failed", this.persistenceHealth()),
+      },
+    );
     this.state = this.load(machines);
-    this.flush();
+    this.persistence.flushSync(!fs.existsSync(this.filePath));
   }
 
   snapshot(): PersistedState {
@@ -165,13 +175,8 @@ export class StateStore extends EventEmitter {
     return path.dirname(this.filePath);
   }
 
-  persistenceHealth(): { dirty: boolean; failureCount: number; lastSuccessAt?: string; errorCode?: string } {
-    return {
-      dirty: this.dirty,
-      failureCount: this.persistenceFailures,
-      lastSuccessAt: this.lastPersistedAt,
-      errorCode: this.persistenceErrorCode,
-    };
+  persistenceHealth(): WriteBehindHealth {
+    return this.persistence.health();
   }
 
   commitMutation<T>(
@@ -216,81 +221,18 @@ export class StateStore extends EventEmitter {
 
   save(): void {
     this.state.revision = Math.max(0, Math.floor(this.state.revision || 0)) + 1;
-    this.dirty = true;
+    this.persistence.markDirty();
     this.emit("change");
-    this.scheduleWrite(WRITE_DEBOUNCE_MS);
   }
 
-  private scheduleWrite(delay: number, unref = false): void {
-    if (this.writeTimer) return;
-    this.writeTimer = setTimeout(() => {
-      this.writeTimer = null;
-      try {
-        this.flush();
-      } catch {
-        // An unavailable disk must not kill live terminals from a timer callback.
-        // Keep the newest in-memory state dirty and retry without busy-looping.
-        this.scheduleWrite(Math.min(30_000, 1000 * 2 ** Math.min(this.persistenceFailures - 1, 5)), true);
-      }
-    }, delay);
-    if (unref) this.writeTimer.unref();
+  /** Resolves once no background state write is scheduled, queued, or in flight. */
+  whenPersistenceIdle(): Promise<void> {
+    return this.persistence.whenIdle();
   }
 
-  /** Persist any pending changes synchronously, cancelling the debounce timer. */
+  /** Persist any pending changes synchronously, superseding a background write in flight. */
   flush(): void {
-    if (this.writeTimer) {
-      clearTimeout(this.writeTimer);
-      this.writeTimer = null;
-    }
-    if (!this.dirty && fs.existsSync(this.filePath)) return;
-    try {
-      this.writeToDisk();
-      this.dirty = false;
-      this.persistenceFailures = 0;
-      this.persistenceErrorCode = undefined;
-      this.lastPersistedAt = now();
-    } catch (error) {
-      this.dirty = true;
-      this.persistenceFailures += 1;
-      const code = (error as NodeJS.ErrnoException)?.code;
-      this.persistenceErrorCode = typeof code === "string" && /^[A-Z0-9_]{1,32}$/.test(code) ? code : "WRITE_FAILED";
-      // Never publish filesystem paths, serialized state, or credentials.
-      this.emit("persistence-failed", this.persistenceHealth());
-      throw error;
-    }
-  }
-
-  private writeToDisk(): void {
-    const directory = path.dirname(this.filePath);
-    const directoryExists = fs.existsSync(directory);
-    fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-    if (!directoryExists) fs.chmodSync(directory, 0o700);
-    // Write to a temp file and rename so a crash or ENOSPC mid-write can never
-    // truncate the live state file — rename is atomic on the same filesystem.
-    const tempPath = `${this.filePath}.tmp`;
-    try {
-      const handle = fs.openSync(tempPath, "w", 0o600);
-      try {
-        fs.writeFileSync(handle, JSON.stringify(this.state, null, 2));
-        fs.fsyncSync(handle);
-      } finally {
-        fs.closeSync(handle);
-      }
-      fs.chmodSync(tempPath, 0o600);
-      if (fs.existsSync(this.filePath)) {
-        fs.copyFileSync(this.filePath, this.backupPath());
-        fs.chmodSync(this.backupPath(), 0o600);
-      }
-      fs.renameSync(tempPath, this.filePath);
-      if (this.replaceBackupOnFlush) {
-        fs.copyFileSync(this.filePath, this.backupPath());
-        fs.chmodSync(this.backupPath(), 0o600);
-        this.replaceBackupOnFlush = false;
-      }
-    } catch (error) {
-      fs.rmSync(tempPath, { force: true });
-      throw error;
-    }
+    this.persistence.flushSync();
   }
 
   createWorkspace(
@@ -949,7 +891,9 @@ export class StateStore extends EventEmitter {
       if (restored) {
         const beforeNormalization = JSON.stringify(restored.state);
         const normalized = { ...this.normalizeRestoredState(restored.state), machines: safeMachines };
-        this.dirty = restored.migrated || restored.normalized || JSON.stringify(normalized) !== beforeNormalization;
+        if (restored.migrated || restored.normalized || JSON.stringify(normalized) !== beforeNormalization) {
+          this.persistence.markDirty(false);
+        }
         this.replaceBackupOnFlush = restored.normalized;
         return normalized;
       }
@@ -961,7 +905,7 @@ export class StateStore extends EventEmitter {
       const backup = this.tryLoadPersisted(this.backupPath(), safeMachines);
       if (backup) {
         console.error(`wmux: recovered state from ${this.backupPath()}`);
-        this.dirty = true;
+        this.persistence.markDirty(false);
         this.replaceBackupOnFlush = backup.normalized;
         return { ...this.normalizeRestoredState(backup.state), machines: safeMachines };
       }

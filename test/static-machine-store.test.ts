@@ -9,7 +9,7 @@ import {
   StaticMachineStoreError,
 } from "../src/server/static-machine-store.js";
 
-test("static machine CRUD is validated, atomic, owner-only, and secret-preserving", () => {
+test("static machine CRUD is validated, atomic, owner-only, and secret-preserving", async () => {
   const directory = privateTempDirectory(path.join(os.tmpdir(), "wmux-static-machines-"));
   const configPath = path.join(directory, ".wmux", "config.json");
   const store = new StaticMachineStore([{
@@ -24,7 +24,7 @@ test("static machine CRUD is validated, atomic, owner-only, and secret-preservin
     },
   }], configPath);
   try {
-    store.create({
+    await store.create({
       id: "remote",
       name: "Remote",
       kind: "ssh",
@@ -41,7 +41,7 @@ test("static machine CRUD is validated, atomic, owner-only, and secret-preservin
     assert.equal(publicLocal?.hasGatewayToken, true);
     assert.doesNotMatch(JSON.stringify(publicLocal), /existing-agent-secret|existing-gateway-secret/);
 
-    store.update("local", {
+    await store.update("local", {
       id: "local",
       name: "Renamed Local",
       kind: "local",
@@ -55,11 +55,11 @@ test("static machine CRUD is validated, atomic, owner-only, and secret-preservin
     assert.equal(updated?.stream?.gatewayToken, "existing-gateway-secret");
     assert.ok(fs.existsSync(`${configPath}.bak`));
 
-    assert.throws(
+    await assert.rejects(
       () => store.update("local", { id: "changed", name: "Changed", kind: "local" }),
       (error) => error instanceof StaticMachineStoreError && error.code === "machine_id_immutable",
     );
-    assert.throws(
+    await assert.rejects(
       () => store.create({
         id: "leaky",
         name: "Leaky",
@@ -69,7 +69,7 @@ test("static machine CRUD is validated, atomic, owner-only, and secret-preservin
       (error) => error instanceof StaticMachineStoreError && error.code === "unsupported_machine_field",
     );
 
-    assert.equal(store.delete("remote"), true);
+    assert.equal(await store.delete("remote"), true);
     const persisted = JSON.parse(fs.readFileSync(configPath, "utf8")) as {
       managedMachineCatalog: boolean;
       localMachine: boolean;
@@ -83,7 +83,7 @@ test("static machine CRUD is validated, atomic, owner-only, and secret-preservin
   }
 });
 
-test("browser updates cannot retarget a hidden session-agent token", () => {
+test("browser updates cannot retarget a hidden session-agent token", async () => {
   const directory = privateTempDirectory(path.join(os.tmpdir(), "wmux-static-agent-origin-"));
   const configPath = path.join(directory, ".wmux", "config.json");
   const store = new StaticMachineStore([{
@@ -97,7 +97,7 @@ test("browser updates cannot retarget a hidden session-agent token", () => {
     agentToken: "hidden-agent-token",
   }], configPath);
   try {
-    assert.throws(
+    await assert.rejects(
       () => store.update("agent", {
         id: "agent",
         name: "Retargeted agent",
@@ -110,7 +110,7 @@ test("browser updates cannot retarget a hidden session-agent token", () => {
       (error) => error instanceof StaticMachineStoreError
         && error.code === "agent_endpoint_immutable_with_token",
     );
-    const updated = store.update("agent", {
+    const updated = await store.update("agent", {
       id: "agent",
       name: "Renamed agent",
       kind: "ssh",
@@ -121,6 +121,65 @@ test("browser updates cannot retarget a hidden session-agent token", () => {
     });
     assert.equal(updated.agentToken, "hidden-agent-token");
     assert.equal(updated.agentUrl, "http://100.64.0.8:3481");
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+const sshMachine = (id: string) => ({ id, name: id, kind: "ssh", host: "100.64.0.8", user: "operator", sessionBackend: "auto" });
+
+test("static machine edits are serialized and durable before they apply", async () => {
+  const directory = privateTempDirectory(path.join(os.tmpdir(), "wmux-static-machines-transact-"));
+  const configPath = path.join(directory, ".wmux", "config.json");
+  const store = new StaticMachineStore([{ id: "local", name: "Local", kind: "local" }], configPath);
+  try {
+    const changes: string[][] = [];
+    store.on("change", (machines: Array<{ id: string }>) => {
+      changes.push(machines.map((machine) => machine.id));
+      // Every published catalog is already on disk.
+      const persisted = JSON.parse(fs.readFileSync(configPath, "utf8")) as { machines: Array<{ id: string }> };
+      assert.deepEqual(persisted.machines.map((machine) => machine.id), changes.at(-1));
+    });
+    await Promise.all([store.create(sshMachine("one")), store.create(sshMachine("two"))]);
+    assert.deepEqual(store.snapshot().map((machine) => machine.id), ["local", "one", "two"]);
+    assert.deepEqual(changes, [["local", "one"], ["local", "one", "two"]]);
+
+    let guardCalls = 0;
+    await assert.rejects(store.delete("one", () => {
+      guardCalls += 1;
+      throw new StaticMachineStoreError(409, "machine_in_use");
+    }), (error) => error instanceof StaticMachineStoreError && error.code === "machine_in_use");
+    assert.equal(guardCalls, 1);
+    assert.deepEqual(store.snapshot().map((machine) => machine.id), ["local", "one", "two"]);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("a failed or refused static machine write leaves the catalog unchanged", async (context) => {
+  const directory = privateTempDirectory(path.join(os.tmpdir(), "wmux-static-machines-failure-"));
+  const configPath = path.join(directory, ".wmux", "config.json");
+  const store = new StaticMachineStore([{ id: "local", name: "Local", kind: "local" }], configPath);
+  try {
+    await store.create(sshMachine("one"));
+    const originalRename = fs.renameSync;
+    context.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+      if (to === configPath) throw Object.assign(new Error("disk full"), { code: "ENOSPC" });
+      return originalRename(from, to);
+    });
+    let changes = 0;
+    store.on("change", () => { changes += 1; });
+    await assert.rejects(store.create(sshMachine("two")), /disk full/);
+    context.mock.restoreAll();
+    assert.deepEqual(store.snapshot().map((machine) => machine.id), ["local", "one"]);
+    assert.equal(changes, 0);
+
+    // A hand edit that no longer validates is never replaced by the editor.
+    fs.writeFileSync(configPath, "{\"machines\": \"not-a-list\"}", { mode: 0o600 });
+    await assert.rejects(store.create(sshMachine("three")));
+    assert.equal(fs.readFileSync(configPath, "utf8"), "{\"machines\": \"not-a-list\"}");
+    assert.deepEqual(store.snapshot().map((machine) => machine.id), ["local", "one"]);
+    assert.deepEqual(fs.readdirSync(path.dirname(configPath)).filter((entry) => entry.includes(".tmp")), []);
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }

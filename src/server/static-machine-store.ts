@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { configSchema, machineSchema } from "./config.js";
+import { DurableFileWriter } from "./durable-file.js";
 import { sessionAgentOriginForEndpoint } from "./session-agent-origin.js";
 import type { MachineConfig } from "./types.js";
 
@@ -39,6 +40,10 @@ export class StaticMachineStoreError extends Error {
 export class StaticMachineStore extends EventEmitter {
   private machines: MachineConfig[];
   private baseConfig: Record<string, unknown>;
+  private readonly writer: DurableFileWriter;
+  // Mutations run one at a time against the committed catalog, so concurrent
+  // edits cannot lose each other and memory only ever reflects durable data.
+  private transactions: Promise<unknown> = Promise.resolve();
 
   constructor(
     initialMachines: MachineConfig[],
@@ -47,6 +52,12 @@ export class StaticMachineStore extends EventEmitter {
     super();
     this.machines = initialMachines.map(cleanStaticMachine);
     this.baseConfig = this.loadBaseConfig();
+    this.writer = new DurableFileWriter(filePath, {
+      backupPath: `${filePath}.bak`,
+      directoryMode: 0o700,
+      // Never replace a hand-edited config that no longer validates.
+      checkPrevious: (contents) => { configSchema.parse(JSON.parse(contents.toString("utf8")) as unknown); },
+    });
   }
 
   snapshot(): MachineConfig[] {
@@ -57,16 +68,23 @@ export class StaticMachineStore extends EventEmitter {
     return this.machines.map(publicMachine);
   }
 
-  create(input: unknown): MachineConfig {
-    const machine = parseEditableMachine(input);
-    if (this.machines.some((candidate) => candidate.id === machine.id)) {
-      throw new StaticMachineStoreError(409, "machine_id_exists");
-    }
-    this.replace([...this.machines, machine]);
-    return structuredClone(machine);
+  /** Resolves after the new catalog is durable. */
+  create(input: unknown): Promise<MachineConfig> {
+    return this.transact(() => {
+      const machine = parseEditableMachine(input);
+      if (this.machines.some((candidate) => candidate.id === machine.id)) {
+        throw new StaticMachineStoreError(409, "machine_id_exists");
+      }
+      return { machines: [...this.machines, machine], result: structuredClone(machine) };
+    });
   }
 
-  update(id: string, input: unknown): MachineConfig {
+  /** Resolves after the new catalog is durable. */
+  update(id: string, input: unknown): Promise<MachineConfig> {
+    return this.transact(() => this.prepareUpdate(id, input));
+  }
+
+  private prepareUpdate(id: string, input: unknown): { machines: MachineConfig[]; result: MachineConfig } {
     const index = this.machines.findIndex((machine) => machine.id === id);
     if (index < 0) throw new StaticMachineStoreError(404, "unknown_static_machine");
     const existing = this.machines[index];
@@ -90,18 +108,33 @@ export class StaticMachineStore extends EventEmitter {
     };
     const next = [...this.machines];
     next[index] = machine;
-    this.replace(next);
-    return structuredClone(machine);
+    return { machines: next, result: structuredClone(machine) };
   }
 
-  delete(id: string): boolean {
-    const next = this.machines.filter((machine) => machine.id !== id);
-    if (next.length === this.machines.length) return false;
-    this.replace(next);
-    return true;
+  /**
+   * Resolves after the new catalog is durable. `assertRemovable` runs inside
+   * the serialized transaction, immediately before the removal is prepared.
+   */
+  delete(id: string, assertRemovable?: () => void): Promise<boolean> {
+    return this.transact(() => {
+      assertRemovable?.();
+      const next = this.machines.filter((machine) => machine.id !== id);
+      if (next.length === this.machines.length) return { result: false };
+      return { machines: next, result: true };
+    });
   }
 
-  private replace(machines: MachineConfig[]): void {
+  private transact<T>(prepare: () => { machines?: MachineConfig[]; result: T }): Promise<T> {
+    const run = this.transactions.then(async () => {
+      const { machines, result } = prepare();
+      if (machines) await this.replace(machines);
+      return result;
+    });
+    this.transactions = run.catch(() => undefined);
+    return run;
+  }
+
+  private async replace(machines: MachineConfig[]): Promise<void> {
     const parsed = configSchema.safeParse({
       ...this.baseConfig,
       managedMachineCatalog: true,
@@ -109,8 +142,16 @@ export class StaticMachineStore extends EventEmitter {
       localMachine: false,
     });
     if (!parsed.success) throw new StaticMachineStoreError(400, "invalid_machine");
-    this.machines = machines.map(cleanStaticMachine);
-    this.persist();
+    const cleaned = machines.map(cleanStaticMachine);
+    const payload = {
+      ...this.baseConfig,
+      managedMachineCatalog: true,
+      localMachine: false,
+      machines: cleaned,
+    };
+    configSchema.parse(payload);
+    await this.writer.write(() => `${JSON.stringify(payload, null, 2)}\n`);
+    this.machines = cleaned;
     this.emit("change", this.snapshot());
   }
 
@@ -130,42 +171,6 @@ export class StaticMachineStore extends EventEmitter {
       throw new Error(
         `wmux managed config is invalid: ${error instanceof Error ? error.message : String(error)}`,
       );
-    }
-  }
-
-  private persist(): void {
-    const directory = path.dirname(this.filePath);
-    const directoryExists = fs.existsSync(directory);
-    fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-    if (!directoryExists) fs.chmodSync(directory, 0o700);
-    const temporary = `${this.filePath}.tmp`;
-    const backup = `${this.filePath}.bak`;
-    const payload = {
-      ...this.baseConfig,
-      managedMachineCatalog: true,
-      localMachine: false,
-      machines: this.machines,
-    };
-    configSchema.parse(payload);
-    try {
-      const handle = fs.openSync(temporary, "w", 0o600);
-      try {
-        fs.writeFileSync(handle, `${JSON.stringify(payload, null, 2)}\n`);
-        fs.fsyncSync(handle);
-      } finally {
-        fs.closeSync(handle);
-      }
-      fs.chmodSync(temporary, 0o600);
-      if (fs.existsSync(this.filePath)) {
-        const current = JSON.parse(fs.readFileSync(this.filePath, "utf8")) as unknown;
-        configSchema.parse(current);
-        fs.copyFileSync(this.filePath, backup);
-        fs.chmodSync(backup, 0o600);
-      }
-      fs.renameSync(temporary, this.filePath);
-    } catch (error) {
-      fs.rmSync(temporary, { force: true });
-      throw error;
     }
   }
 }
