@@ -99,7 +99,7 @@ export const bootstrapRoutes: readonly ApiRoute[] = [
         collapsedWorkspaceIds?: string[];
         favoriteWorkspaceIds?: string[];
       };
-      deps.settings.update({
+      await deps.settings.update({
         terminalFontSize: body.terminalFontSize,
         terminalScrollbackRows: body.terminalScrollbackRows,
         colorScheme: body.colorScheme,

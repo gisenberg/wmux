@@ -38,6 +38,8 @@ test("restart clears a pre-exposure delivery binding and permits the same submis
     if (registration?.kind !== "agent-input-registration") return;
     const exchange = credentials.exchange(registration, registrationInput(credentials, registration));
     if (exchange.outcome !== "issued") return;
+    // The register route discloses the relay secret only once it is durable.
+    await credentials.whenDurable();
     let principal = credentials.authenticate(exchange.relaySecret);
     if (principal?.kind !== "agent-input-source") return;
     const captured = requests.capture(boundInput({
@@ -115,6 +117,8 @@ test("restart after exposure remains quarantined while list-present and never re
     if (registration?.kind !== "agent-input-registration") throw new Error("registration unavailable");
     const exchange = credentials.exchange(registration, registrationInput(credentials, registration));
     if (exchange.outcome !== "issued") throw new Error("source unavailable");
+    // The register route discloses the relay secret only once it is durable.
+    await credentials.whenDurable();
     let principal = credentials.authenticate(exchange.relaySecret);
     if (principal?.kind !== "agent-input-source") throw new Error("principal unavailable");
     const captureInput = boundInput({
@@ -166,6 +170,8 @@ test("durable delivery identity accepts SDK-success ack after relay restart with
     if (registration?.kind !== "agent-input-registration") throw new Error("registration unavailable");
     const exchange = credentials.exchange(registration, registrationInput(credentials, registration));
     if (exchange.outcome !== "issued") throw new Error("source unavailable");
+    // The register route discloses the relay secret only once it is durable.
+    await credentials.whenDurable();
     let principal = credentials.authenticate(exchange.relaySecret);
     if (principal?.kind !== "agent-input-source") throw new Error("principal unavailable");
     const captured = requests.capture(boundInput({ sourceId: exchange.sourceId, workspaceId: "workspace", tabId: "tab", paneId: "pane",

@@ -576,7 +576,7 @@ export class AgentSessionService {
   archiveRepositorySnapshot(
     paneId: string,
     snapshot: WorkingTreeSnapshot,
-  ): AgentTimelineSnapshotLink | undefined {
+  ): Promise<AgentTimelineSnapshotLink | undefined> {
     return this.timelines.archiveWorkingTreeSnapshot(paneId, snapshot);
   }
 

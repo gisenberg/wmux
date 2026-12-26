@@ -43,7 +43,7 @@ export const machineRoutes: readonly ApiRoute[] = [
         sendJson(404, { error: "machine_management_disabled" });
         return;
       }
-      const machine = deps.staticMachines.create(await readJsonBody());
+      const machine = await deps.staticMachines.create(await readJsonBody());
       deps.hostRegistry.updateStaticMachines(deps.staticMachines.snapshot());
       await refreshCatalogState(deps);
       sendJson(201, {
@@ -64,7 +64,7 @@ export const machineRoutes: readonly ApiRoute[] = [
       }
       if (!match) throw new Error("machine update route matched without captures");
       const id = decodeURIComponent(match[1]);
-      const machine = deps.staticMachines.update(id, await readJsonBody());
+      const machine = await deps.staticMachines.update(id, await readJsonBody());
       deps.hostRegistry.updateStaticMachines(deps.staticMachines.snapshot());
       await refreshCatalogState(deps);
       sendJson(200, {
@@ -85,13 +85,16 @@ export const machineRoutes: readonly ApiRoute[] = [
       }
       if (!match) throw new Error("machine delete route matched without captures");
       const id = decodeURIComponent(match[1]);
-      if (
-        deps.state.hasMachineReferences(id)
-        || deps.sessions.hasLiveSessionsForMachine(id)
-      ) {
-        throw new HttpError(409, "machine_in_use");
-      }
-      const removed = deps.staticMachines.delete(id);
+      const hostRegistry = deps.hostRegistry;
+      const removed = await deps.staticMachines.delete(id, {
+        assertRemovable: () => {
+          if (deps.state.hasMachineReferences(id) || deps.sessions.hasLiveSessionsForMachine(id)) {
+            throw new HttpError(409, "machine_in_use");
+          }
+        },
+        withdraw: (remaining) => hostRegistry.updateStaticMachines(remaining),
+        restore: (machines) => hostRegistry.updateStaticMachines(machines),
+      });
       if (!removed) {
         sendJson(404, { error: "unknown_static_machine" });
         return;
@@ -124,6 +127,8 @@ export const machineRoutes: readonly ApiRoute[] = [
         decodeURIComponent(match[1]),
         { name: record.name, disabled: record.disabled },
       );
+      // An operator's rename or disable is acknowledged only once it is durable.
+      await deps.hostRegistry.whenDurable();
       await refreshCatalogState(deps);
       sendJson(200, {
         host,

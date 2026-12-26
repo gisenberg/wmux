@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
+import { DurableFileWriter, WriteBehindFile } from "./durable-file.js";
 import { hasPrivatePermissions } from "./private-permissions.js";
 import os from "node:os";
 import path from "node:path";
@@ -446,6 +447,12 @@ export class AgentInputCredentialStore extends EventEmitter {
   private readonly challengeTtlMs: number;
   private readonly pruneTimer?: ReturnType<typeof setInterval>;
   private disposed = false;
+  private readonly writer: DurableFileWriter;
+  // Commits apply to memory at once and reach disk in the background, so a
+  // slow disk never stalls pane spawns or requests. Anything that discloses
+  // a secret or rotation awaits whenDurable() first; see the class notes.
+  private readonly persistence: WriteBehindFile;
+  private persistenceFailureLogged = false;
 
   constructor(
     readonly filePath = defaultPath(),
@@ -460,9 +467,37 @@ export class AgentInputCredentialStore extends EventEmitter {
       throw new Error("agent input challenge TTL must be between 1 and 30 seconds");
     }
     this.ensureSecureParent();
+    this.writer = new DurableFileWriter(this.filePath, {
+      backupPath: `${this.filePath}.bak`,
+      // The backup rename is durable before the primary rename replaces it.
+      syncDirectory: "each-rename",
+      // Tests observe directory fsync boundaries; production uses the writer's own,
+      // which runs off the event loop for background writes.
+      directorySync: this.options.directoryFsync
+        ? (_directory, target) => this.options.directoryFsync?.(path.dirname(path.resolve(this.filePath)), target)
+        : undefined,
+      beforeCommit: () => this.options.beforeRename?.(),
+      // Rotate only a valid primary into the backup; never a damaged one.
+      checkPrevious: (contents) => {
+        this.assertSecureFile(this.filePath);
+        return this.parseEnvelope(contents.toString("utf8")) !== undefined;
+      },
+    });
+    removeLegacyTemporaries(this.filePath);
+    this.persistence = new WriteBehindFile(this.writer, {
+      serialize: () => this.serialize(),
+      onPersisted: () => { this.persistenceFailureLogged = false; },
+      onFailure: (error) => {
+        if (this.persistenceFailureLogged) return;
+        this.persistenceFailureLogged = true;
+        console.error(`wmux: failed to persist agent input credentials; retrying: ${(error as NodeJS.ErrnoException)?.code ?? "WRITE_FAILED"}`);
+      },
+    });
     const loaded = this.load();
     this.data = loaded.recovered ? invalidateRecoveredEnvelope(loaded.data, this.options.hashKey) : loaded.data;
-    if (loaded.recovered || loaded.migrated || !fs.existsSync(this.filePath)) this.persist(this.data, false);
+    if (loaded.recovered || loaded.migrated || !fs.existsSync(this.filePath)) {
+      this.writer.writeSync(this.serialize(), { skipBackup: true });
+    }
     const pruneIntervalMs = options.pruneIntervalMs ?? DEFAULT_AGENT_INPUT_CREDENTIAL_PRUNE_INTERVAL_MS;
     if (pruneIntervalMs > 0) {
       this.pruneTimer = setInterval(() => this.prune(), pruneIntervalMs);
@@ -670,6 +705,39 @@ export class AgentInputCredentialStore extends EventEmitter {
     return result;
   }
 
+  /**
+   * Rotates the source credential and resolves once the rotation is durable.
+   * If that write fails, the rotation is rolled back so the caller's current
+   * credential keeps working: the new secret was never disclosed, and leaving
+   * it in place would lock the source out for good.
+   */
+  async refreshDurably(principal: AgentInputSourcePrincipal, input: RefreshAgentInputSource, nowMs = Date.now()): Promise<{
+    sourceId: string;
+    relaySecret: string;
+    expiresAt: number;
+    credentialGeneration: number;
+  }> {
+    const previous = this.data.sources.find((candidate) => candidate.id === principal.sourceId);
+    const before = previous ? structuredClone(previous) : undefined;
+    const result = this.refresh(principal, input, nowMs);
+    try {
+      await this.whenDurable();
+    } catch (error) {
+      if (before) {
+        this.commit((draft) => {
+          const index = draft.sources.findIndex((candidate) => candidate.id === result.sourceId);
+          // Roll back only this rotation: never a later one, and never a revocation.
+          const current = index >= 0 ? draft.sources[index] : undefined;
+          if (current && current.revokedAt === undefined && current.credentialGeneration === result.credentialGeneration) {
+            draft.sources[index] = before;
+          }
+        });
+      }
+      throw error;
+    }
+    return result;
+  }
+
   refresh(principal: AgentInputSourcePrincipal, input: RefreshAgentInputSource, nowMs = Date.now()): {
     sourceId: string;
     relaySecret: string;
@@ -791,10 +859,26 @@ export class AgentInputCredentialStore extends EventEmitter {
     });
   }
 
+  /**
+   * Resolves once every commit made so far is durable, and rejects if the write
+   * that covers them fails. Await it before disclosing a secret, a rotation, or
+   * a challenge, so a crash can never revive authority the caller saw retired.
+   */
+  whenDurable(): Promise<void> {
+    return this.persistence.whenDurable();
+  }
+
+  /** Stops timers and persists pending commits synchronously. */
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
     if (this.pruneTimer) clearInterval(this.pruneTimer);
+    try {
+      this.persistence.flushSync();
+    } catch {
+      console.error("wmux: could not persist agent input credentials during shutdown");
+    }
+    this.persistence.dispose();
   }
 
   private verifier(kind: "capability" | "source" | "challenge", id: string, secret: string): z.infer<typeof verifierSchema> {
@@ -873,12 +957,20 @@ export class AgentInputCredentialStore extends EventEmitter {
     const result = mutate(draft);
     envelopeSchema.parse(draft);
     if (JSON.stringify(draft) !== JSON.stringify(this.data)) {
-      this.persist(draft, true);
       this.data = draft;
+      this.persistence.markDirty();
       this.emit("change");
       after?.();
     }
     return structuredClone(result);
+  }
+
+  private serialize(): string {
+    // Re-check the storage boundary at every write, not only at startup.
+    this.ensureSecureParent();
+    const backupPath = `${this.filePath}.bak`;
+    if (fs.existsSync(backupPath)) this.assertSecureFile(backupPath);
+    return `${JSON.stringify(this.data, null, 2)}\n`;
   }
 
   private load(): { data: Envelope; recovered: boolean; migrated: boolean } {
@@ -895,8 +987,12 @@ export class AgentInputCredentialStore extends EventEmitter {
   private readEnvelope(filePath: string): { data: Envelope; migrated: boolean } | undefined {
     if (!fs.existsSync(filePath)) return undefined;
     this.assertSecureFile(filePath);
+    return this.parseEnvelope(fs.readFileSync(filePath, "utf8"));
+  }
+
+  private parseEnvelope(raw: string): { data: Envelope; migrated: boolean } | undefined {
     try {
-      const input = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
+      const input = JSON.parse(raw) as unknown;
       const version = input && typeof input === "object" ? (input as { schemaVersion?: unknown }).schemaVersion : undefined;
       if (typeof version === "number" && Number.isInteger(version) && version > CURRENT_AGENT_INPUT_CREDENTIAL_SCHEMA_VERSION) {
         throw new UnsupportedAgentInputCredentialVersionError(version);
@@ -983,40 +1079,6 @@ export class AgentInputCredentialStore extends EventEmitter {
     } catch (error) {
       if (error instanceof UnsupportedAgentInputCredentialVersionError) throw error;
       return undefined;
-    }
-  }
-
-  private persist(data: Envelope, rotateBackup: boolean): void {
-    this.ensureSecureParent();
-    const temporary = `${this.filePath}.${process.pid}.${crypto.randomBytes(8).toString("hex")}.tmp`;
-    try {
-      const handle = fs.openSync(temporary, "wx", 0o600);
-      try {
-        fs.writeFileSync(handle, `${JSON.stringify(data, null, 2)}\n`);
-        fs.fsyncSync(handle);
-      } finally {
-        fs.closeSync(handle);
-      }
-      if (rotateBackup && fs.existsSync(this.filePath) && this.readEnvelope(this.filePath)) {
-        const backupPath = `${this.filePath}.bak`;
-        if (fs.existsSync(backupPath)) this.assertSecureFile(backupPath);
-        const backupTemporary = `${backupPath}.${process.pid}.${crypto.randomBytes(8).toString("hex")}.tmp`;
-        const backupHandle = fs.openSync(backupTemporary, "wx", 0o600);
-        try {
-          fs.writeFileSync(backupHandle, fs.readFileSync(this.filePath));
-          fs.fsyncSync(backupHandle);
-        } finally {
-          fs.closeSync(backupHandle);
-        }
-        fs.renameSync(backupTemporary, backupPath);
-        this.fsyncContainingDirectory("backup");
-      }
-      this.options.beforeRename?.();
-      fs.renameSync(temporary, this.filePath);
-      this.fsyncContainingDirectory("primary");
-    } catch (error) {
-      fs.rmSync(temporary, { force: true });
-      throw error;
     }
   }
 
@@ -1314,5 +1376,29 @@ const fsyncDirectory = (directory: string): void => {
     fs.fsyncSync(handle);
   } finally {
     fs.closeSync(handle);
+  }
+};
+
+/** Removes temporaries of the pre-DurableFileWriter naming (`<file>.<pid>.<hex>.tmp`) left by a crash. */
+const removeLegacyTemporaries = (filePath: string): void => {
+  const directory = path.dirname(filePath);
+  const names = [path.basename(filePath), `${path.basename(filePath)}.bak`];
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(directory);
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    for (const name of names) {
+      const match = entry.startsWith(`${name}.`) ? /^(\d+)\.[0-9a-f]{16}\.tmp$/.exec(entry.slice(name.length + 1)) : null;
+      if (!match) continue;
+      const pid = Number(match[1]);
+      let live = false;
+      if (pid !== process.pid) {
+        try { process.kill(pid, 0); live = true; } catch (error) { live = (error as NodeJS.ErrnoException).code === "EPERM"; }
+      }
+      if (!live) fs.rmSync(path.join(directory, entry), { force: true });
+    }
   }
 };

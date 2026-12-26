@@ -68,7 +68,7 @@ const snapshotFixture = (): WorkingTreeSnapshot => ({
   },
 });
 
-test("agent timelines survive restart and render without terminal activity", () => {
+test("agent timelines survive restart and render without terminal activity", async () => {
   const directory = fs.mkdtempSync(
     path.join(os.tmpdir(), "wmux-agent-timeline-"),
   );
@@ -77,10 +77,8 @@ test("agent timelines survive restart and render without terminal activity", () 
     const timelinePath = path.join(directory, "agent-timelines.json");
     const state = new StateStore(machines, statePath);
     const paneId = state.snapshot().workspaces[0].tabs[0].panes[0].id;
-    const service = new AgentSessionService(
-      state,
-      AgentTimelineStore.persistent(timelinePath),
-    );
+    const timelines = AgentTimelineStore.persistent(timelinePath);
+    const service = new AgentSessionService(state, timelines);
     service.recordAgentEvent({
       paneId,
       runId: "turn-one",
@@ -91,13 +89,13 @@ test("agent timelines survive restart and render without terminal activity", () 
       summary: "Codex is working",
       prompt: "Inspect the repository.",
     });
+    // A wmux shutdown flushes both write-behind stores.
     state.flush();
+    timelines.flush();
 
     const reloadedState = new StateStore(machines, statePath);
-    const reloaded = new AgentSessionService(
-      reloadedState,
-      AgentTimelineStore.persistent(timelinePath),
-    );
+    const reloadedTimelines = AgentTimelineStore.persistent(timelinePath);
+    const reloaded = new AgentSessionService(reloadedState, reloadedTimelines);
     const timeline = reloaded.timelineForSession("session-one");
     assert.deepEqual(
       timeline?.entries.map((entry) => [entry.kind, entry.text]),
@@ -117,7 +115,7 @@ test("agent timelines survive restart and render without terminal activity", () 
       summary: "Codex completed",
       message: "Repository inspection complete.",
     });
-    const archive = reloaded.archiveRepositorySnapshot(
+    const archive = await reloaded.archiveRepositorySnapshot(
       paneId,
       snapshotFixture(),
     );
@@ -128,6 +126,8 @@ test("agent timelines survive restart and render without terminal activity", () 
       "+changed",
     );
 
+    // Without a shutdown flush, the background write alone must make it durable.
+    await reloadedTimelines.whenPersistenceIdle();
     const persistedTimeline = AgentTimelineStore
       .persistent(timelinePath)
       .snapshot()[0];

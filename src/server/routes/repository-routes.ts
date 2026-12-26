@@ -52,7 +52,7 @@ export const repositoryRoutes: readonly ApiRoute[] = [
           paneId,
           abortController.signal,
         );
-        const archive = deps.agentSessions.archiveRepositorySnapshot(
+        const archive = await deps.agentSessions.archiveRepositorySnapshot(
           paneId,
           snapshot,
         );

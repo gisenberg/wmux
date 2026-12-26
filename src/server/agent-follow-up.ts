@@ -293,7 +293,7 @@ export class AgentFollowUpService {
       });
       let archivedSnapshot: AgentTimelineSnapshotLink | undefined;
       if (snapshot) {
-        archivedSnapshot = this.agentSessions.archiveRepositorySnapshot(
+        archivedSnapshot = await this.agentSessions.archiveRepositorySnapshot(
           previous.paneId,
           snapshot,
         );

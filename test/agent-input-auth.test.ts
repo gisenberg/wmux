@@ -267,7 +267,7 @@ test("server challenges are one-shot, renewable, and exact to capability, pane, 
   }
 });
 
-test("capability and source expiry, unsupported versions, migrations, backup recovery, and future refusal fail closed", () => {
+test("capability and source expiry, unsupported versions, migrations, backup recovery, and future refusal fail closed", async () => {
   const directory = privateTempDirectory(path.join(os.tmpdir(), "wmux-input-auth-durable-"));
   const filePath = path.join(directory, "credentials.json");
   try {
@@ -289,6 +289,7 @@ test("capability and source expiry, unsupported versions, migrations, backup rec
       runtimeAttestation: createOpenCodeRuntimeAttestation("T".repeat(43), futureChallenge, 20_000),
     }, 2_002), /runtime_attestation_invalid/, "future-dated runtime evidence is not fresh");
 
+    await store.whenDurable();
     const envelope = JSON.parse(fs.readFileSync(filePath, "utf8"));
     const legacyHash = { salt: "00".repeat(16), digest: "00".repeat(32) };
     const migrationPath = path.join(directory, "migration.json");
@@ -307,7 +308,9 @@ test("capability and source expiry, unsupported versions, migrations, backup rec
     assert.ok(migrated.snapshot().sources.every((source) => source.revokedAt !== undefined));
 
     store.issueRegistrationCapability(context, 3_000);
+    await store.whenDurable();
     store.issueRegistrationCapability(context, 3_001);
+    await store.whenDurable();
     fs.writeFileSync(filePath, "{broken", { mode: 0o600 });
     const recovered = new AgentInputCredentialStore(filePath, { hashKey: "server-key" });
     assert.ok(recovered.snapshot().capabilities.length >= 1);
@@ -325,9 +328,16 @@ test("capability and source expiry, unsupported versions, migrations, backup rec
       beforeRename: () => { if (fail) throw new Error("injected"); },
     });
     fail = true;
-    assert.throws(() => atomic.issueRegistrationCapability(context), /injected/);
-    assert.equal(atomic.snapshot().capabilities.length, 0);
-    assert.equal(JSON.parse(fs.readFileSync(atomicPath, "utf8")).capabilities.length, 0);
+    const unpersisted = atomic.issueRegistrationCapability(context);
+    await assert.rejects(atomic.whenDurable(), /injected/);
+    assert.equal(JSON.parse(fs.readFileSync(atomicPath, "utf8")).capabilities.length, 0, "a failed write never lands partially");
+    assert.deepEqual(fs.readdirSync(directory).filter((entry) => entry.startsWith("atomic.json.") && entry.includes(".tmp")), []);
+    const restartedAtomic = new AgentInputCredentialStore(atomicPath, { hashKey: "server-key" });
+    assert.equal(restartedAtomic.authenticate(unpersisted.capability), undefined, "an unpersisted grant fails closed after a restart");
+    restartedAtomic.dispose();
+    fail = false;
+    atomic.dispose();
+    assert.equal(JSON.parse(fs.readFileSync(atomicPath, "utf8")).capabilities.length, 1, "shutdown flushes the pending grant");
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }
@@ -623,7 +633,7 @@ test("record-id HMAC authentication keeps malformed bearer floods off the event-
   }
 });
 
-test("credential rotation and revoke fsync directory rename boundaries and fail closed after an unacknowledged primary fsync", () => {
+test("credential rotation and revoke fsync directory rename boundaries and fail closed after an unacknowledged primary fsync", async () => {
   const directory = privateTempDirectory(path.join(os.tmpdir(), "wmux-input-auth-directory-fsync-"));
   const filePath = path.join(directory, "credentials.json");
   try {
@@ -647,9 +657,11 @@ test("credential rotation and revoke fsync directory rename boundaries and fail 
     const refreshInput = registration(store, principal, "R".repeat(43), 1_004);
     events.length = 0;
     const refreshed = store.refresh(principal, refreshInput, 1_004);
+    await store.whenDurable();
     assert.deepEqual(events, ["backup", "primary"], "rotation fsyncs the backup and primary directory entries");
     events.length = 0;
     assert.equal(store.revoke(exchange.sourceId, 1_005), true);
+    await store.whenDurable();
     assert.deepEqual(events, ["backup", "primary"], "revoke fsyncs the backup and primary directory entries");
     assert.equal(store.authenticate(refreshed.relaySecret, 1_006), undefined);
 
@@ -673,12 +685,15 @@ test("credential rotation and revoke fsync directory rename boundaries and fail 
     const faultPrincipal = faulted.authenticate(faultExchange.relaySecret, 2_003);
     if (faultPrincipal?.kind !== "agent-input-source") throw new Error("fault principal unavailable");
     const faultRefreshInput = registration(faulted, faultPrincipal, "R".repeat(43), 2_004);
+    await faulted.whenDurable();
     failPrimarySync = true;
-    assert.throws(() => faulted.refresh(
-      faultPrincipal,
-      faultRefreshInput,
-      2_004,
-    ), /injected-directory-fsync/);
+    faulted.refresh(faultPrincipal, faultRefreshInput, 2_004);
+    await assert.rejects(faulted.whenDurable(), /injected-directory-fsync/,
+      "the refresh route never discloses a rotation whose directory entry is unacknowledged");
+    assert.equal(faulted.authenticate(faultExchange.relaySecret, 2_005), undefined,
+      "the old secret is retired in memory at once");
+    failPrimarySync = false;
+    faulted.dispose();
     const restarted = new AgentInputCredentialStore(faultPath, { hashKey: "server-key" });
     assert.equal(restarted.snapshot().sources[0].credentialGeneration, 2);
     assert.equal(restarted.authenticate(faultExchange.relaySecret, 2_005), undefined,
@@ -696,10 +711,10 @@ test("credential rotation and revoke fsync directory rename boundaries and fail 
   }
 });
 
-test("backup recovery invalidates pre-refresh, pre-revoke, and pre-exchange authority before authentication", () => {
+test("backup recovery invalidates pre-refresh, pre-revoke, and pre-exchange authority before authentication", async () => {
   const directory = privateTempDirectory(path.join(os.tmpdir(), "wmux-input-auth-monotonic-recovery-"));
   try {
-    const createSource = (name: string) => {
+    const createSource = async (name: string) => {
       const filePath = path.join(directory, `${name}.json`);
       const store = new AgentInputCredentialStore(filePath, { hashKey: "server-key" });
       const capability = store.issueRegistrationCapability(context, 1_000);
@@ -708,12 +723,14 @@ test("backup recovery invalidates pre-refresh, pre-revoke, and pre-exchange auth
       const exchange = store.exchange(registrationPrincipal,
         registration(store, registrationPrincipal, "N".repeat(42) + name[0], 1_002), 1_002);
       if (exchange.outcome !== "issued") throw new Error("source unavailable");
+      // The register route discloses the relay secret only after this.
+      await store.whenDurable();
       const principal = store.authenticate(exchange.relaySecret, 1_003);
       if (principal?.kind !== "agent-input-source") throw new Error("principal unavailable");
       return { filePath, store, capability, exchange, principal };
     };
 
-    const exchanged = createSource("exchange");
+    const exchanged = await createSource("exchange");
     fs.writeFileSync(exchanged.filePath, "{broken", { mode: 0o600 });
     const recoveredExchange = new AgentInputCredentialStore(exchanged.filePath, { hashKey: "server-key" });
     assert.equal(recoveredExchange.authenticate(exchanged.capability.capability, 1_004), undefined);
@@ -721,17 +738,19 @@ test("backup recovery invalidates pre-refresh, pre-revoke, and pre-exchange auth
     assert.ok(recoveredExchange.snapshot().capabilities.every((item) => item.usedAt !== undefined));
     assert.ok(recoveredExchange.snapshot().sources.every((item) => item.revokedAt !== undefined));
 
-    const refreshed = createSource("refresh");
+    const refreshed = await createSource("refresh");
     const rotated = refreshed.store.refresh(refreshed.principal,
       registration(refreshed.store, refreshed.principal, "R".repeat(43), 1_004), 1_004);
+    await refreshed.store.whenDurable();
     fs.writeFileSync(refreshed.filePath, "{broken", { mode: 0o600 });
     const recoveredRefresh = new AgentInputCredentialStore(refreshed.filePath, { hashKey: "server-key" });
     assert.equal(recoveredRefresh.authenticate(refreshed.exchange.relaySecret, 1_005), undefined);
     assert.equal(recoveredRefresh.authenticate(rotated.relaySecret, 1_005), undefined);
     assert.ok(recoveredRefresh.snapshot().sources.every((item) => item.revokedAt !== undefined));
 
-    const revoked = createSource("revoke");
+    const revoked = await createSource("revoke");
     revoked.store.revoke(revoked.exchange.sourceId, 1_004);
+    await revoked.store.whenDurable();
     fs.writeFileSync(revoked.filePath, "{broken", { mode: 0o600 });
     const recoveredRevoke = new AgentInputCredentialStore(revoked.filePath, { hashKey: "server-key" });
     assert.equal(recoveredRevoke.authenticate(revoked.exchange.relaySecret, 1_005), undefined);
@@ -762,6 +781,80 @@ test("retired source records compact without allowing an old source ID or creden
     const current = issue("current", 31 * 24 * 60 * 60 * 1_000 + 1_000);
     assert.notEqual(current.sourceId, old.sourceId);
   } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("credential commits never fsync on the event loop and are durable once whenDurable resolves", async (context_) => {
+  const directory = privateTempDirectory(path.join(os.tmpdir(), "wmux-input-auth-background-"));
+  const filePath = path.join(directory, "credentials.json");
+  const store = new AgentInputCredentialStore(filePath, { hashKey: "server-key" });
+  try {
+    const blockingCalls: string[] = [];
+    for (const name of ["fsyncSync", "copyFileSync", "writeFileSync"] as const) {
+      const original = fs[name] as (...args: unknown[]) => unknown;
+      context_.mock.method(fs, name, (...args: unknown[]) => {
+        blockingCalls.push(name);
+        return original(...args);
+      });
+    }
+    const capability = store.issueRegistrationCapability(context, 1_000);
+    const principal = store.authenticate(capability.capability, 1_001);
+    if (principal?.kind !== "agent-input-registration") throw new Error("registration unavailable");
+    const exchange = store.exchange(principal, registration(store, principal, "B".repeat(43), 1_002), 1_002);
+    if (exchange.outcome !== "issued") throw new Error("source unavailable");
+    await store.whenDurable();
+    const persisted = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    assert.equal(persisted.sources.length, 1);
+    assert.equal(persisted.sources[0].id, exchange.sourceId);
+    const backup = JSON.parse(fs.readFileSync(`${filePath}.bak`, "utf8"));
+    assert.ok(backup.capabilities.length <= persisted.capabilities.length);
+
+    const source = store.authenticate(exchange.relaySecret, 1_003);
+    if (source?.kind !== "agent-input-source") throw new Error("source principal unavailable");
+    const refreshed = store.refresh(source, registration(store, source, "C".repeat(43), 1_004), 1_004);
+    assert.equal(store.authenticate(exchange.relaySecret, 1_005), undefined, "rotation retires the old secret in memory at once");
+    await store.whenDurable();
+    assert.equal(JSON.parse(fs.readFileSync(filePath, "utf8")).sources[0].credentialGeneration, refreshed.credentialGeneration);
+    context_.mock.restoreAll();
+    assert.deepEqual(blockingCalls, []);
+  } finally {
+    store.dispose();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("a refresh whose write fails rolls back so the current credential keeps working", async () => {
+  const directory = privateTempDirectory(path.join(os.tmpdir(), "wmux-input-auth-refresh-rollback-"));
+  const filePath = path.join(directory, "credentials.json");
+  let fail = false;
+  const store = new AgentInputCredentialStore(filePath, {
+    hashKey: "server-key",
+    beforeRename: () => { if (fail) throw Object.assign(new Error("injected-refresh-write"), { code: "EIO" }); },
+  });
+  try {
+    const capability = store.issueRegistrationCapability(context, 1_000);
+    const registrationPrincipal = store.authenticate(capability.capability, 1_001);
+    if (registrationPrincipal?.kind !== "agent-input-registration") throw new Error("registration unavailable");
+    const exchange = store.exchange(registrationPrincipal, registration(store, registrationPrincipal, "K".repeat(43), 1_002), 1_002);
+    if (exchange.outcome !== "issued") throw new Error("source unavailable");
+    await store.whenDurable();
+    const principal = store.authenticate(exchange.relaySecret, 1_003);
+    if (principal?.kind !== "agent-input-source") throw new Error("principal unavailable");
+
+    fail = true;
+    await assert.rejects(store.refreshDurably(principal, registration(store, principal, "L".repeat(43), 1_004), 1_004),
+      /injected-refresh-write/);
+    const retained = store.authenticate(exchange.relaySecret, 1_005);
+    assert.equal(retained?.kind, "agent-input-source", "the undisclosed rotation is rolled back");
+    fail = false;
+    store.dispose();
+    const restarted = new AgentInputCredentialStore(filePath, { hashKey: "server-key" });
+    assert.equal(restarted.authenticate(exchange.relaySecret, 1_006)?.kind, "agent-input-source",
+      "the rolled-back credential is what reaches disk");
+    restarted.dispose();
+  } finally {
+    store.dispose();
     fs.rmSync(directory, { recursive: true, force: true });
   }
 });

@@ -139,6 +139,7 @@ export const agentInputRoutes: readonly ApiRoute[] = [
       const context = ctx.deps.agentInputCredentials.registrationContext(ctx.principal.capabilityId);
       if (!context || !liveContext(ctx, context)) throw new HttpError(409, "pane_unavailable");
       const challenge = ctx.deps.agentInputCredentials.issueRuntimeChallenge(ctx.principal);
+      await ctx.deps.agentInputCredentials.whenDurable();
       ctx.sendJson(201, {
         type: "server_challenge",
         handshakeSchema: OPENCODE_RUNTIME_HANDSHAKE_SCHEMA,
@@ -159,6 +160,7 @@ export const agentInputRoutes: readonly ApiRoute[] = [
       const source = ctx.deps.agentInputCredentials.sourceForPrincipal(principal);
       if (!source || !liveContext(ctx, source.context)) throw new HttpError(409, "pane_unavailable");
       const challenge = ctx.deps.agentInputCredentials.issueRuntimeChallenge(principal);
+      await ctx.deps.agentInputCredentials.whenDurable();
       ctx.sendJson(201, {
         type: "server_challenge",
         handshakeSchema: OPENCODE_RUNTIME_HANDSHAKE_SCHEMA,
@@ -185,6 +187,8 @@ export const agentInputRoutes: readonly ApiRoute[] = [
         ctx.principal as AgentInputRegistrationPrincipal,
         body,
       );
+      // Disclose a credential only once its issuance, and the capability it consumed, are durable.
+      await ctx.deps.agentInputCredentials.whenDurable();
       if (result.outcome === "already_exchanged") {
         ctx.sendJson(200, result, NO_STORE);
         return;
@@ -206,7 +210,9 @@ export const agentInputRoutes: readonly ApiRoute[] = [
       const body = parse(refreshSchema, await ctx.readJsonBody(MAX_SOURCE_BODY));
       const source = ctx.deps.agentInputCredentials.sourceForPrincipal(principal);
       if (!source || !liveContext(ctx, source.context)) throw new HttpError(409, "pane_unavailable");
-      ctx.sendJson(200, ctx.deps.agentInputCredentials.refresh(principal, body), NO_STORE);
+      // The rotation is durable before the new secret leaves, so a crash cannot revive the old one;
+      // a failed write rolls it back so the current credential keeps working.
+      ctx.sendJson(200, await ctx.deps.agentInputCredentials.refreshDurably(principal, body), NO_STORE);
     },
   },
   {

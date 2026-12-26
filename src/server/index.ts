@@ -107,10 +107,8 @@ const main = async (): Promise<void> => {
   const settings = new SettingsStore(undefined, {
     terminalFontSize: config.terminalFontSize,
   });
-  const agentSessions = new AgentSessionService(
-    state,
-    AgentTimelineStore.persistent(),
-  );
+  const agentTimelines = AgentTimelineStore.persistent();
+  const agentSessions = new AgentSessionService(state, agentTimelines);
   const sessionManager = new SessionManager(
     state,
     currentMachines,
@@ -187,6 +185,12 @@ const main = async (): Promise<void> => {
     } catch {
       exitCode = 1;
       console.error("wmux: shutdown could not persist the latest state; continuing session detachment and exiting unsuccessfully");
+    }
+    try {
+      agentTimelines.flush();
+    } catch {
+      exitCode = 1;
+      console.error("wmux: shutdown could not persist the latest agent timelines; exiting unsuccessfully");
     }
     hostRegistry.dispose();
     sessionManager.disposeAll();

@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
 import { machineIdSchema, machineNameSchema, userSchema } from "./config.js";
+import { DurableFileWriter, WriteBehindFile } from "./durable-file.js";
 import { isAllowedRegistrationAddress, normalizeIpAddress } from "./proxy-address.js";
 import type { MachineConfig } from "./types.js";
 
@@ -210,6 +211,10 @@ export class HostRegistry extends EventEmitter {
   private staticMachines: MachineConfig[];
   private readonly hosts = new Map<string, RegisteredHostRecord>();
   private expiryTimer: ReturnType<typeof setTimeout> | null = null;
+  // Registrations arrive on every heartbeat and are resent, so the registry is
+  // write-behind: memory is authoritative and a slow disk never stalls them.
+  private readonly persistence: WriteBehindFile;
+  private failureLogged = false;
 
   constructor(
     staticMachines: MachineConfig[],
@@ -220,6 +225,15 @@ export class HostRegistry extends EventEmitter {
     private readonly hasLiveSession: (machineId: string) => boolean = () => false,
   ) {
     super();
+    this.persistence = new WriteBehindFile(new DurableFileWriter(filePath), {
+      serialize: () => `${JSON.stringify({ schemaVersion: CURRENT_HOST_REGISTRY_SCHEMA_VERSION, hosts: [...this.hosts.values()] }, null, 2)}\n`,
+      onPersisted: () => { this.failureLogged = false; },
+      onFailure: (error) => {
+        if (this.failureLogged) return;
+        this.failureLogged = true;
+        console.error(`wmux: failed to persist the host registry; retrying: ${(error as NodeJS.ErrnoException)?.code ?? "WRITE_FAILED"}`);
+      },
+    });
     this.staticMachines = structuredClone(staticMachines);
     this.staticIds = new Set(["local", ...staticMachines.map((machine) => machine.id)]);
     this.load();
@@ -389,9 +403,26 @@ export class HostRegistry extends EventEmitter {
     return changed;
   }
 
+  /** Stops timers and persists pending registrations synchronously. */
   dispose(): void {
     if (this.expiryTimer) clearTimeout(this.expiryTimer);
     this.expiryTimer = null;
+    try {
+      this.persistence.flushSync();
+    } catch {
+      console.error("wmux: could not persist the host registry during shutdown");
+    }
+    this.persistence.dispose();
+  }
+
+  /** Resolves once every registry change so far is durable; rejects if the covering write fails. */
+  whenDurable(): Promise<void> {
+    return this.persistence.whenDurable();
+  }
+
+  /** Resolves once no background registry write is scheduled, queued, or in flight. */
+  whenPersistenceIdle(): Promise<void> {
+    return this.persistence.whenIdle();
   }
 
   private load(): void {
@@ -461,7 +492,10 @@ export class HostRegistry extends EventEmitter {
       for (const [id, record] of loadedHosts) this.hosts.set(id, record);
       // Legacy files are re-saved once so unsafe fields and malformed siblings
       // are removed and future binaries can enforce downgrade refusal.
-      if (migrated) this.persist();
+      if (migrated) {
+        this.persistence.markDirty(false);
+        this.persistence.flushSync();
+      }
     } catch (error) {
       if (error instanceof UnsupportedHostRegistryVersionError || error instanceof InvalidHostRegistryError) {
         throw error;
@@ -489,25 +523,7 @@ export class HostRegistry extends EventEmitter {
   }
 
   private persist(): void {
-    fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
-    const tempPath = `${this.filePath}.tmp`;
-    try {
-      const handle = fs.openSync(tempPath, "w", 0o600);
-      try {
-        fs.writeFileSync(
-          handle,
-          `${JSON.stringify({ schemaVersion: CURRENT_HOST_REGISTRY_SCHEMA_VERSION, hosts: [...this.hosts.values()] }, null, 2)}\n`,
-        );
-        fs.fsyncSync(handle);
-      } finally {
-        fs.closeSync(handle);
-      }
-      fs.chmodSync(tempPath, 0o600);
-      fs.renameSync(tempPath, this.filePath);
-    } catch (error) {
-      fs.rmSync(tempPath, { force: true });
-      throw error;
-    }
+    this.persistence.markDirty();
   }
 
   private scheduleNextChange(): void {

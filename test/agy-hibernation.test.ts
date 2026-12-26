@@ -545,11 +545,11 @@ test("sweepIdlePanes honors off setting, active workspace guard, and idle thresh
     assert.deepEqual(await service.sweepIdlePanes(nowMs), []);
 
     // Threshold 12h (> 6h idle) -> sweeps nothing
-    settings.update({ agyAutoHibernateHours: 12 });
+    await settings.update({ agyAutoHibernateHours: 12 });
     assert.deepEqual(await service.sweepIdlePanes(nowMs), []);
 
     // Threshold 4h (< 6h idle) -> skips active workspace (client connected), hibernates inactive workspace!
-    settings.update({ agyAutoHibernateHours: 4 });
+    await settings.update({ agyAutoHibernateHours: 4 });
     const hibernated = await service.sweepIdlePanes(nowMs);
     assert.deepEqual(hibernated, [{ paneId: secondPaneId, conversationId: "conv-1234-abcd" }]);
     assert.equal(state.findPane(paneId)?.hibernatedAgy, undefined);

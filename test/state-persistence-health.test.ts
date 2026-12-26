@@ -38,3 +38,36 @@ test("background disk failure preserves live state and retries the newest snapsh
     fs.rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test("debounced state writes never block the event loop on a synchronous fsync or copy", async (context) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "wmux-persistence-async-"));
+  const file = path.join(directory, "state.json");
+  const state = new StateStore([{ id: "local", name: "Local", kind: "local" }], file);
+  const blockingCalls: string[] = [];
+  for (const name of ["fsyncSync", "copyFileSync", "writeFileSync"] as const) {
+    const original = fs[name] as (...args: unknown[]) => unknown;
+    context.mock.method(fs, name, (...args: unknown[]) => {
+      blockingCalls.push(name);
+      return original(...args);
+    });
+  }
+  try {
+    for (let index = 0; index < 3; index += 1) {
+      state.createWorkspace("local");
+      const expected = state.snapshot().workspaces.length;
+      const deadline = Date.now() + 5000;
+      while (state.persistenceHealth().dirty && Date.now() < deadline) {
+        await delay(20);
+        await state.whenPersistenceIdle();
+      }
+      assert.equal(state.persistenceHealth().dirty, false);
+      assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).workspaces.length, expected);
+      assert.equal(JSON.parse(fs.readFileSync(`${file}.bak`, "utf8")).workspaces.length, expected - 1);
+    }
+    assert.deepEqual(blockingCalls, []);
+  } finally {
+    context.mock.restoreAll();
+    state.flush();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
