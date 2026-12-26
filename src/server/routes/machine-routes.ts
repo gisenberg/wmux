@@ -85,10 +85,15 @@ export const machineRoutes: readonly ApiRoute[] = [
       }
       if (!match) throw new Error("machine delete route matched without captures");
       const id = decodeURIComponent(match[1]);
-      const removed = await deps.staticMachines.delete(id, () => {
-        if (deps.state.hasMachineReferences(id) || deps.sessions.hasLiveSessionsForMachine(id)) {
-          throw new HttpError(409, "machine_in_use");
-        }
+      const hostRegistry = deps.hostRegistry;
+      const removed = await deps.staticMachines.delete(id, {
+        assertRemovable: () => {
+          if (deps.state.hasMachineReferences(id) || deps.sessions.hasLiveSessionsForMachine(id)) {
+            throw new HttpError(409, "machine_in_use");
+          }
+        },
+        withdraw: (remaining) => hostRegistry.updateStaticMachines(remaining),
+        restore: (machines) => hostRegistry.updateStaticMachines(machines),
       });
       if (!removed) {
         sendJson(404, { error: "unknown_static_machine" });
@@ -122,6 +127,8 @@ export const machineRoutes: readonly ApiRoute[] = [
         decodeURIComponent(match[1]),
         { name: record.name, disabled: record.disabled },
       );
+      // An operator's rename or disable is acknowledged only once it is durable.
+      await deps.hostRegistry.whenDurable();
       await refreshCatalogState(deps);
       sendJson(200, {
         host,

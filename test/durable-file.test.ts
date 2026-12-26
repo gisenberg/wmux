@@ -189,3 +189,97 @@ test("write-once files are private and published only after their content is dur
   assertPrivateFile(filePath);
   assert.deepEqual(temporaries(path.dirname(filePath)), []);
 }));
+
+test("each-rename makes the backup entry durable before the primary is replaced", () => withDirectory(async (directory) => {
+  const filePath = path.join(directory, "store.json");
+  const backupPath = `${filePath}.bak`;
+  const events: string[] = [];
+  const writer = new DurableFileWriter(filePath, {
+    backupPath,
+    syncDirectory: "each-rename",
+    directorySync: (_directory, target) => {
+      events.push(`${target}:${fs.readFileSync(target === "backup" ? backupPath : filePath, "utf8")}`);
+    },
+    beforeCommit: () => events.push("before-commit"),
+  });
+  writer.writeSync("one");
+  assert.deepEqual(events, ["before-commit", "primary:one"], "a first write has no backup to sync");
+  events.length = 0;
+  await writer.write(() => "two");
+  assert.deepEqual(events, ["backup:one", "before-commit", "primary:two"]);
+  events.length = 0;
+  writer.writeSync("three", { skipBackup: true });
+  assert.equal(fs.readFileSync(backupPath, "utf8"), "one", "skipBackup leaves the backup untouched");
+  assert.deepEqual(events, ["before-commit", "primary:three"]);
+}));
+
+test("checkPrevious can keep the existing backup instead of rotating an invalid primary", () => withDirectory(async (directory) => {
+  const filePath = path.join(directory, "store.json");
+  const backupPath = `${filePath}.bak`;
+  const writer = new DurableFileWriter(filePath, {
+    backupPath,
+    checkPrevious: (contents) => contents.toString("utf8") !== "damaged",
+  });
+  writer.writeSync("good");
+  writer.writeSync("damaged");
+  assert.equal(fs.readFileSync(backupPath, "utf8"), "good");
+  await writer.write(() => "repaired");
+  assert.equal(fs.readFileSync(backupPath, "utf8"), "good", "the damaged primary never becomes the backup");
+  assert.equal(fs.readFileSync(filePath, "utf8"), "repaired");
+  assert.deepEqual(temporaries(directory), []);
+}));
+
+test("write-behind durability waiters resolve on success and reject only for the attempt that covered them", (context) => withDirectory(async (directory) => {
+  const filePath = path.join(directory, "store.json");
+  let value = "one";
+  const persistence = new WriteBehindFile(new DurableFileWriter(filePath), { serialize: () => value });
+  await persistence.whenDurable();
+  persistence.markDirty();
+  await persistence.whenDurable();
+  assert.equal(fs.readFileSync(filePath, "utf8"), "one");
+
+  const originalRename = fs.renameSync;
+  let failing = true;
+  context.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (failing && to === filePath) throw Object.assign(new Error("disk full"), { code: "ENOSPC" });
+    return originalRename(from, to);
+  });
+  value = "two";
+  persistence.markDirty();
+  await assert.rejects(persistence.whenDurable(), /disk full/);
+  failing = false;
+  persistence.flushSync();
+  await persistence.whenDurable();
+  assert.equal(fs.readFileSync(filePath, "utf8"), "two");
+  persistence.dispose();
+}));
+
+test("a superseded background write that fails does not report the store unhealthy", (context) => withDirectory(async (directory) => {
+  const filePath = path.join(directory, "store.json");
+  let value = "background";
+  const failures: unknown[] = [];
+  const persistence = new WriteBehindFile(new DurableFileWriter(filePath), { serialize: () => value, onFailure: (error) => failures.push(error) });
+  const originalOpen = fs.promises.open;
+  let parked = 0;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  context.mock.method(fs.promises, "open", async (...args: Parameters<typeof fs.promises.open>) => {
+    if (!String(args[0]).startsWith(`${filePath}.tmp.`)) return originalOpen(...args);
+    parked += 1;
+    await gate;
+    throw Object.assign(new Error("late failure"), { code: "EIO" });
+  });
+  persistence.markDirty();
+  while (parked === 0) await new Promise((resolve) => setTimeout(resolve, 5));
+  // A synchronous flush commits newer content while the background write is parked.
+  value = "flushed";
+  persistence.flushSync();
+  release();
+  await persistence.whenIdle();
+  context.mock.restoreAll();
+  assert.deepEqual(failures, []);
+  assert.equal(persistence.health().errorCode, undefined);
+  assert.equal(persistence.isDirty, false);
+  assert.equal(fs.readFileSync(filePath, "utf8"), "flushed");
+  persistence.dispose();
+}));

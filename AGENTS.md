@@ -99,9 +99,10 @@ Keep websocket, media, clipboard, hook, and run endpoints behind the same networ
 - Persist store files through `DurableFileWriter` and `WriteBehindFile` in `src/server/durable-file.ts`.
   Synchronous `fsyncSync`/`copyFileSync` on request, timer, or event paths stalls every socket behind a slow disk, so background writes run their temp-file write, fsync, and backup copy in the thread pool, and only the generation-checked final renames run synchronously.
   Write-behind (`WriteBehindFile`) suits stores whose memory is authoritative and whose disk copy may briefly trail it: state, agent timelines, and the host registry.
-  Stores whose writes a client must see as durable (settings and static machines) await the write before responding and keep memory unchanged when it fails.
+  Stores whose writes a client must see as durable (settings and static machines) run serialized transactions that change memory only after the write, and operator registry edits await `whenDurable()` before responding.
   Synchronous `writeSync`/`flushSync` is reserved for startup, shutdown, and callers that must be durable before continuing, such as the Antigravity hibernation marker before its signal.
-  The agent-input credential and request stores still commit synchronously because their durability-before-return guards authority; move them only with transactional async commits that never leave memory looser than disk.
+  The agent-input credential store is write-behind with backup and primary directory-entry fsyncs in that order: a grant lost in a crash fails closed, revocation and rotation retire authority in memory at once, and every route that discloses a relay secret, rotation, or challenge awaits `whenDurable()` first so a crash cannot revive authority a client saw retired.
+  The agent-input request store still commits synchronously, because each commit is an exactly-once delivery boundary that must be durable before the next external step.
 - Browser/server wire contracts live in `src/shared/protocol.ts`, including pane and event WebSocket unions. Keep credentials and other server-only configuration in `src/server/types.ts`; do not reintroduce parallel client/server wire shapes.
 - HTTP endpoints are declarative `HttpRoute` entries under `src/server/routes/`, and each route owns its stable id, exact method/path matcher, body policy, authorization policy, and handler.
   Keep request dispatch in `request-dispatch.ts`, static delivery in `static-files.ts`, event publication in `event-broadcast.ts`, and WebSocket upgrades in `ws-upgrade.ts`.

@@ -9,15 +9,27 @@ export interface DurableFileOptions {
   directoryMode?: number;
   /** Keep the previous primary here before each replacement. */
   backupPath?: string;
-  /** Also fsync the parent directory so the rename itself survives a crash. */
-  syncDirectory?: boolean;
-  /** With backupPath: inspects the current primary before it becomes the backup; throwing aborts the write. */
-  checkPrevious?: (contents: Buffer) => void;
+  /**
+   * Also fsync the parent directory so the rename itself survives a crash.
+   * "each-rename" also makes the backup rename durable before the primary is replaced.
+   */
+  syncDirectory?: boolean | "each-rename";
+  /** Replaces the directory fsync, for example to observe its boundaries in tests. */
+  directorySync?: (directory: string, target: "backup" | "primary") => void | Promise<void>;
+  /** Runs synchronously immediately before the primary rename. */
+  beforeCommit?: () => void;
+  /**
+   * With backupPath: inspects the current primary before it becomes the backup.
+   * Returning false keeps the existing backup; throwing aborts the write.
+   */
+  checkPrevious?: (contents: Buffer) => boolean | void;
 }
 
 export interface DurableWriteOptions {
   /** Make the backup a copy of the new content instead of the previous primary. */
   replaceBackup?: boolean;
+  /** Leave the backup untouched for this write. */
+  skipBackup?: boolean;
 }
 
 interface Waiter {
@@ -65,7 +77,7 @@ export class DurableFileWriter {
   writeSync(data: string, options: DurableWriteOptions = {}): void {
     const generation = ++this.generation;
     const temporaryPath = this.nextTemporaryPath();
-    const backupTemporaryPath = this.options.backupPath ? this.nextTemporaryPath(this.options.backupPath) : undefined;
+    const backupTemporaryPath = this.backupTemporaryPathFor(options);
     try {
       this.ensureDirectorySync();
       writeAndSyncSync(temporaryPath, data, this.mode);
@@ -73,13 +85,16 @@ export class DurableFileWriter {
         if (options.replaceBackup) writeAndSyncSync(backupTemporaryPath, data, this.mode);
         else this.copyPrimarySync(backupTemporaryPath);
       }
-      this.commit(generation, temporaryPath, backupTemporaryPath);
+      if (this.commitBackup(backupTemporaryPath) && this.options.syncDirectory === "each-rename") {
+        this.syncDirectoryNow("backup");
+      }
+      this.commitPrimary(generation, temporaryPath);
     } catch (error) {
       removeQuietly(temporaryPath);
       if (backupTemporaryPath) removeQuietly(backupTemporaryPath);
       throw error;
     }
-    if (this.options.syncDirectory) syncDirectorySync(path.dirname(this.filePath));
+    if (this.options.syncDirectory) this.syncDirectoryNow("primary");
     // Anything queued before this write is already covered by it.
     const queued = this.queued;
     this.queued = null;
@@ -95,7 +110,10 @@ export class DurableFileWriter {
       const waiter = { resolve, reject };
       if (this.queued) {
         this.queued.produce = produce;
-        this.queued.options = { replaceBackup: this.queued.options.replaceBackup || options.replaceBackup };
+        this.queued.options = {
+          replaceBackup: this.queued.options.replaceBackup || options.replaceBackup,
+          skipBackup: this.queued.options.skipBackup && options.skipBackup,
+        };
         this.queued.waiters.push(waiter);
       } else {
         this.queued = { produce, options, waiters: [waiter] };
@@ -136,7 +154,7 @@ export class DurableFileWriter {
 
   private async writeInBackground(generation: number, data: string, options: DurableWriteOptions): Promise<void> {
     const temporaryPath = this.nextTemporaryPath();
-    const backupTemporaryPath = this.options.backupPath ? this.nextTemporaryPath(this.options.backupPath) : undefined;
+    const backupTemporaryPath = this.backupTemporaryPathFor(options);
     let committed = false;
     try {
       await this.ensureDirectory();
@@ -145,9 +163,14 @@ export class DurableFileWriter {
         if (options.replaceBackup) await writeAndSync(backupTemporaryPath, data, this.mode);
         else await this.copyPrimary(backupTemporaryPath);
       }
-      // A newer write already reached disk while this one was in flight.
+      // A newer write already reached disk while this one was in flight. Every
+      // check below is immediately followed by its synchronous rename.
       if (this.committedGeneration > generation) return;
-      this.commit(generation, temporaryPath, backupTemporaryPath);
+      if (this.commitBackup(backupTemporaryPath) && this.options.syncDirectory === "each-rename") {
+        await this.syncDirectoryInBackground("backup");
+        if (this.committedGeneration > generation) return;
+      }
+      this.commitPrimary(generation, temporaryPath);
       committed = true;
     } finally {
       if (!committed) {
@@ -155,16 +178,46 @@ export class DurableFileWriter {
         if (backupTemporaryPath) await fs.promises.rm(backupTemporaryPath, { force: true }).catch(() => undefined);
       }
     }
-    if (this.options.syncDirectory) await syncDirectory(path.dirname(this.filePath));
+    if (this.options.syncDirectory) await this.syncDirectoryInBackground("primary");
   }
 
-  /** Synchronous so that no other commit can interleave between the check and the renames. */
-  private commit(generation: number, temporaryPath: string, backupTemporaryPath: string | undefined): void {
-    if (backupTemporaryPath && this.options.backupPath) {
-      if (fs.existsSync(backupTemporaryPath)) fs.renameSync(backupTemporaryPath, this.options.backupPath);
-    }
+  private backupTemporaryPathFor(options: DurableWriteOptions): string | undefined {
+    return this.options.backupPath && !options.skipBackup ? this.nextTemporaryPath(this.options.backupPath) : undefined;
+  }
+
+  /** Publishes a prepared backup; false when there was no previous primary to keep. */
+  private commitBackup(backupTemporaryPath: string | undefined): boolean {
+    if (!backupTemporaryPath || !this.options.backupPath || !fs.existsSync(backupTemporaryPath)) return false;
+    fs.renameSync(backupTemporaryPath, this.options.backupPath);
+    return true;
+  }
+
+  /** Synchronous so that no other commit can interleave between a generation check and this rename. */
+  private commitPrimary(generation: number, temporaryPath: string): void {
+    this.options.beforeCommit?.();
     fs.renameSync(temporaryPath, this.filePath);
     this.committedGeneration = generation;
+  }
+
+  private syncDirectoryNow(target: "backup" | "primary"): void {
+    const directory = path.dirname(this.filePath);
+    if (this.options.directorySync) {
+      void this.options.directorySync(directory, target);
+      return;
+    }
+    // Windows flushes file contents before rename but cannot fsync a directory.
+    if (process.platform === "win32") return;
+    syncDirectorySync(directory);
+  }
+
+  private async syncDirectoryInBackground(target: "backup" | "primary"): Promise<void> {
+    const directory = path.dirname(this.filePath);
+    if (this.options.directorySync) {
+      await this.options.directorySync(directory, target);
+      return;
+    }
+    if (process.platform === "win32") return;
+    await syncDirectory(directory);
   }
 
   private copyPrimarySync(destination: string): void {
@@ -177,7 +230,7 @@ export class DurableFileWriter {
     }
     try {
       const contents = fs.readFileSync(source);
-      this.options.checkPrevious?.(contents);
+      if (this.options.checkPrevious?.(contents) === false) return;
       writeAndSyncSync(destination, contents, this.mode);
     } finally {
       fs.closeSync(source);
@@ -192,7 +245,7 @@ export class DurableFileWriter {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
       throw error;
     }
-    this.options.checkPrevious?.(contents);
+    if (this.options.checkPrevious?.(contents) === false) return;
     await writeAndSync(destination, contents, this.mode);
   }
 
@@ -340,11 +393,14 @@ const MAX_RETRY_DELAY_MS = 30_000;
 export class WriteBehindFile {
   private dirty = false;
   private changeSequence = 0;
+  // The newest change sequence known to be on disk.
+  private persistedSequence = 0;
   private failures = 0;
   private errorCode?: string;
   private lastSuccessAt?: string;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private retrying = false;
+  private durableWaiters: Array<{ sequence: number; resolve: () => void; reject: (error: unknown) => void }> = [];
 
   constructor(
     private readonly writer: DurableFileWriter,
@@ -372,20 +428,31 @@ export class WriteBehindFile {
     if (schedule && !this.retrying) this.schedule(this.options.debounceMs ?? 0, false);
   }
 
+  /**
+   * Resolves once every change recorded so far is on disk. Rejects if the
+   * write attempt covering them fails; later attempts keep retrying.
+   */
+  whenDurable(): Promise<void> {
+    if (this.persistedSequence >= this.changeSequence) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      this.durableWaiters.push({ sequence: this.changeSequence, resolve, reject });
+    });
+  }
+
   /** Persist synchronously, superseding any background write in flight. Throws on failure. */
   flushSync(force = false): void {
     if (!this.dirty && !force) return;
     this.clearTimer();
+    const sequence = this.changeSequence;
     const writeOptions = this.options.writeOptions?.() ?? {};
     try {
       this.writer.writeSync(this.options.serialize(), writeOptions);
     } catch (error) {
-      this.recordFailure(error);
+      this.recordFailure(error, sequence);
       throw error;
     }
-    this.dirty = false;
     this.retrying = false;
-    this.recordSuccess(writeOptions);
+    this.recordSuccess(sequence, writeOptions);
   }
 
   /** Resolves once no write is scheduled, queued, or in flight; a backoff retry does not count. */
@@ -423,40 +490,58 @@ export class WriteBehindFile {
       this.retrying = false;
       return;
     }
-    let writtenSequence = -1;
-    let writeOptions: DurableWriteOptions = {};
+    let sequence = this.changeSequence;
+    const writeOptions = this.options.writeOptions?.() ?? {};
     this.writer.write(() => {
-      writtenSequence = this.changeSequence;
-      writeOptions = this.options.writeOptions?.() ?? {};
+      sequence = this.changeSequence;
       return this.options.serialize();
-    }).then(() => {
-      // Changes made while the write was in flight stay dirty for their own write.
-      if (this.changeSequence === writtenSequence) this.dirty = false;
-      this.retrying = false;
-      this.recordSuccess(writeOptions);
+    }, writeOptions).then(() => {
+      this.recordSuccess(sequence, writeOptions);
+      if (this.retrying) {
+        // This write recovered the store; drop the backoff so new changes use the normal delay.
+        this.retrying = false;
+        this.clearTimer();
+      }
       if (this.dirty) this.schedule(this.options.debounceMs ?? 0, false);
     }, (error: unknown) => {
+      // A synchronous flush already committed newer content: this failure is moot.
+      if (this.persistedSequence >= sequence) return;
       // A failing disk must never throw into callers; retry the newest content without busy-looping.
-      this.recordFailure(error);
+      this.recordFailure(error, sequence);
       this.retrying = true;
       this.clearTimer();
       this.schedule(Math.min(MAX_RETRY_DELAY_MS, 1000 * 2 ** Math.min(this.failures - 1, 5)), true);
     });
   }
 
-  private recordSuccess(writeOptions: DurableWriteOptions): void {
+  private recordSuccess(sequence: number, writeOptions: DurableWriteOptions): void {
+    if (sequence > this.persistedSequence) this.persistedSequence = sequence;
+    // Changes made while the write was in flight stay dirty for their own write.
+    if (this.persistedSequence >= this.changeSequence) this.dirty = false;
     this.failures = 0;
     this.errorCode = undefined;
     this.lastSuccessAt = new Date().toISOString();
     this.options.onPersisted?.(writeOptions);
+    const waiting = this.durableWaiters;
+    this.durableWaiters = [];
+    for (const waiter of waiting) {
+      if (waiter.sequence <= this.persistedSequence) waiter.resolve();
+      else this.durableWaiters.push(waiter);
+    }
   }
 
-  private recordFailure(error: unknown): void {
+  private recordFailure(error: unknown, sequence: number): void {
     this.dirty = true;
     this.failures += 1;
     const code = (error as NodeJS.ErrnoException)?.code;
     this.errorCode = typeof code === "string" && /^[A-Z0-9_]{1,32}$/.test(code) ? code : "WRITE_FAILED";
     this.options.onFailure?.(error);
+    const waiting = this.durableWaiters;
+    this.durableWaiters = [];
+    for (const waiter of waiting) {
+      if (waiter.sequence <= sequence) waiter.reject(error);
+      else this.durableWaiters.push(waiter);
+    }
   }
 }
 
@@ -481,5 +566,19 @@ export const writeNewDurableFile = async (filePath: string, data: string, mode =
   } catch (error) {
     await fs.promises.rm(temporaryPath, { force: true }).catch(() => undefined);
     throw error;
+  }
+};
+
+/** Removes temporaries writeNewDurableFile left in `directory` when a process crashed mid-write. */
+export const removeStaleNewFileTemporaries = (directory: string): void => {
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(directory);
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    const match = /\.tmp\.(\d+)\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.exec(entry);
+    if (match && !isLiveOtherProcess(Number(match[1]))) removeQuietly(path.join(directory, entry));
   }
 };

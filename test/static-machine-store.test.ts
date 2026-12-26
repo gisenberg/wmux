@@ -145,12 +145,28 @@ test("static machine edits are serialized and durable before they apply", async 
     assert.deepEqual(changes, [["local", "one"], ["local", "one", "two"]]);
 
     let guardCalls = 0;
-    await assert.rejects(store.delete("one", () => {
-      guardCalls += 1;
-      throw new StaticMachineStoreError(409, "machine_in_use");
+    const withdrawn: string[][] = [];
+    await assert.rejects(store.delete("one", {
+      assertRemovable: () => {
+        guardCalls += 1;
+        throw new StaticMachineStoreError(409, "machine_in_use");
+      },
+      withdraw: (remaining) => withdrawn.push(remaining.map((machine) => machine.id)),
     }), (error) => error instanceof StaticMachineStoreError && error.code === "machine_in_use");
     assert.equal(guardCalls, 1);
+    assert.deepEqual(withdrawn, [], "a refused delete never withdraws the machine");
     assert.deepEqual(store.snapshot().map((machine) => machine.id), ["local", "one", "two"]);
+
+    // The machine is withdrawn before its removal reaches disk.
+    let withdrawnBeforeWrite = false;
+    assert.equal(await store.delete("one", {
+      withdraw: (remaining) => {
+        withdrawnBeforeWrite = JSON.parse(fs.readFileSync(configPath, "utf8")).machines.some((machine: { id: string }) => machine.id === "one");
+        withdrawn.push(remaining.map((machine) => machine.id));
+      },
+    }), true);
+    assert.equal(withdrawnBeforeWrite, true);
+    assert.deepEqual(withdrawn, [["local", "two"]]);
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }
@@ -170,6 +186,12 @@ test("a failed or refused static machine write leaves the catalog unchanged", as
     let changes = 0;
     store.on("change", () => { changes += 1; });
     await assert.rejects(store.create(sshMachine("two")), /disk full/);
+    const restored: string[][] = [];
+    await assert.rejects(store.delete("one", {
+      withdraw: () => undefined,
+      restore: (machines) => restored.push(machines.map((machine) => machine.id)),
+    }), /disk full/);
+    assert.deepEqual(restored, [["local", "one"]], "a failed delete restores the withdrawn machine");
     context.mock.restoreAll();
     assert.deepEqual(store.snapshot().map((machine) => machine.id), ["local", "one"]);
     assert.equal(changes, 0);

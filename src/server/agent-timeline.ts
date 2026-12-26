@@ -10,7 +10,7 @@ import type {
   DelegationState,
   WorkingTreeSnapshot,
 } from "../shared/protocol.js";
-import { DurableFileWriter, WriteBehindFile, writeNewDurableFile } from "./durable-file.js";
+import { DurableFileWriter, removeStaleNewFileTemporaries, WriteBehindFile, writeNewDurableFile } from "./durable-file.js";
 import { createId } from "./id.js";
 
 export const CURRENT_AGENT_TIMELINE_SCHEMA_VERSION = 1;
@@ -146,6 +146,7 @@ export class AgentTimelineStore extends EventEmitter {
       })
       : undefined;
     this.sessions = this.load();
+    if (this.archiveDirectory) removeStaleNewFileTemporaries(this.archiveDirectory);
   }
 
   /** Resolves once no background timeline write is scheduled, queued, or in flight. */
@@ -263,8 +264,14 @@ export class AgentTimelineStore extends EventEmitter {
       filesTouched: snapshot.files.map((file) => file.path).slice(0, 2_000),
     };
     await this.writeSnapshotArchive(id, capturedAt, snapshot);
-    // Retention may have removed the session while the archive was written.
-    if (!this.sessions.includes(session)) return undefined;
+    // Retention may have removed the session while the archive was written;
+    // an archive no timeline links to must not linger.
+    if (!this.sessions.includes(session)) {
+      if (this.archiveDirectory) {
+        await fs.promises.rm(path.join(this.archiveDirectory, `${id}.json`), { force: true }).catch(() => undefined);
+      }
+      return undefined;
+    }
     const latest = session.entries.at(-1);
     const changed = this.appendEntry(session, {
       id: createId("timeline"),

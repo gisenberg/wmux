@@ -415,6 +415,11 @@ export class HostRegistry extends EventEmitter {
     this.persistence.dispose();
   }
 
+  /** Resolves once every registry change so far is durable; rejects if the covering write fails. */
+  whenDurable(): Promise<void> {
+    return this.persistence.whenDurable();
+  }
+
   /** Resolves once no background registry write is scheduled, queued, or in flight. */
   whenPersistenceIdle(): Promise<void> {
     return this.persistence.whenIdle();

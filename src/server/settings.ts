@@ -53,9 +53,10 @@ export const defaultSettings: WmuxSettings = {
 
 export class SettingsStore extends EventEmitter {
   private settings: WmuxSettings;
-  // The newest settings known to be on disk, restored when a later write fails.
-  private persisted: WmuxSettings;
   private readonly writer: DurableFileWriter;
+  // Updates run one at a time against durable settings, so readers never see
+  // a value that could still roll back and concurrent updates cannot interleave.
+  private updates: Promise<unknown> = Promise.resolve();
   private readonly defaults: WmuxSettings;
 
   constructor(
@@ -70,7 +71,6 @@ export class SettingsStore extends EventEmitter {
     this.writer = new DurableFileWriter(filePath, { backupPath: this.backupPath() });
     this.settings = this.load();
     this.writer.writeSync(this.serialize(this.settings));
-    this.persisted = this.settings;
   }
 
   snapshot(): WmuxSettings {
@@ -82,11 +82,18 @@ export class SettingsStore extends EventEmitter {
   }
 
   /**
-   * Applies the change in memory at once, then resolves after it is durable.
-   * The disk write runs in the background, so a slow fsync never stalls the
-   * event loop; a failed write restores the last durable settings.
+   * Resolves with the new settings once they are durable. The disk write runs
+   * in the background, so a slow fsync never stalls the event loop; memory and
+   * "change" listeners see the update only after it is on disk, and a failed
+   * write leaves both unchanged.
    */
-  async update(input: Partial<WmuxSettings>): Promise<WmuxSettings> {
+  update(input: Partial<WmuxSettings>): Promise<WmuxSettings> {
+    const run = this.updates.then(() => this.applyUpdate(input));
+    this.updates = run.catch(() => undefined);
+    return run;
+  }
+
+  private async applyUpdate(input: Partial<WmuxSettings>): Promise<WmuxSettings> {
     const next = normalizeSettings({
       terminalFontSize: input.terminalFontSize ?? this.settings.terminalFontSize,
       terminalScrollbackRows: input.terminalScrollbackRows ?? this.settings.terminalScrollbackRows,
@@ -101,27 +108,12 @@ export class SettingsStore extends EventEmitter {
       collapsedWorkspaceIds: input.collapsedWorkspaceIds ?? this.settings.collapsedWorkspaceIds,
       favoriteWorkspaceIds: input.favoriteWorkspaceIds ?? this.settings.favoriteWorkspaceIds,
     }, this.defaults.terminalFontSize);
+    await this.writer.write(() => this.serialize(next));
     this.settings = next;
-    let written: WmuxSettings | undefined;
-    try {
-      await this.writer.write(() => {
-        written = this.settings;
-        return this.serialize(written);
-      });
-    } catch (error) {
-      // Roll back unless a later update already replaced this one; that update reports its own outcome.
-      if (this.settings === next) this.settings = this.persisted;
-      throw error;
-    }
-    if (written) this.persisted = written;
     this.emit("change");
     return this.snapshot();
   }
 
-  /** Resolves once no background settings write is queued or in flight. */
-  whenPersistenceIdle(): Promise<void> {
-    return this.writer.whenIdle();
-  }
 
   private serialize(settings: WmuxSettings): string {
     return JSON.stringify({ schemaVersion: CURRENT_SETTINGS_SCHEMA_VERSION, ...settings }, null, 2);

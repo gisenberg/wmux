@@ -76,6 +76,8 @@ export const registryRoutes: readonly ApiRoute[] = [
       }
       if (!match) throw new Error("registry delete route matched without captures");
       const removed = deps.hostRegistry.unregister(decodeURIComponent(match[1]));
+      // An operator's removal is acknowledged only once it is durable.
+      if (removed) await deps.hostRegistry.whenDurable();
       sendJson(removed ? 200 : 404, { removed });
     },
   },

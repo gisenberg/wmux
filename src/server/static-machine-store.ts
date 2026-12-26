@@ -28,6 +28,12 @@ const editableKeys = new Set([
 ]);
 const editableStreamKeys = new Set(["provider", "gatewayUrl", "gatewayOpenUrl"]);
 
+export interface StaticMachineDeleteHooks {
+  assertRemovable?: () => void;
+  withdraw?: (remaining: MachineConfig[]) => void;
+  restore?: (machines: MachineConfig[]) => void;
+}
+
 export class StaticMachineStoreError extends Error {
   constructor(
     readonly status: number,
@@ -112,22 +118,37 @@ export class StaticMachineStore extends EventEmitter {
   }
 
   /**
-   * Resolves after the new catalog is durable. `assertRemovable` runs inside
-   * the serialized transaction, immediately before the removal is prepared.
+   * Resolves after the new catalog is durable. Inside the serialized
+   * transaction and in one synchronous step, `assertRemovable` checks that
+   * nothing uses the machine and `withdraw` stops new panes from targeting it,
+   * so nothing can start using it while the write is in flight; `restore`
+   * undoes the withdrawal if the write fails.
    */
-  delete(id: string, assertRemovable?: () => void): Promise<boolean> {
+  delete(id: string, hooks: StaticMachineDeleteHooks = {}): Promise<boolean> {
     return this.transact(() => {
-      assertRemovable?.();
+      hooks.assertRemovable?.();
       const next = this.machines.filter((machine) => machine.id !== id);
       if (next.length === this.machines.length) return { result: false };
-      return { machines: next, result: true };
+      hooks.withdraw?.(structuredClone(next));
+      return {
+        machines: next,
+        result: true,
+        rollback: () => hooks.restore?.(this.snapshot()),
+      };
     });
   }
 
-  private transact<T>(prepare: () => { machines?: MachineConfig[]; result: T }): Promise<T> {
+  private transact<T>(prepare: () => { machines?: MachineConfig[]; result: T; rollback?: () => void }): Promise<T> {
     const run = this.transactions.then(async () => {
-      const { machines, result } = prepare();
-      if (machines) await this.replace(machines);
+      const { machines, result, rollback } = prepare();
+      if (machines) {
+        try {
+          await this.replace(machines);
+        } catch (error) {
+          rollback?.();
+          throw error;
+        }
+      }
       return result;
     });
     this.transactions = run.catch(() => undefined);
