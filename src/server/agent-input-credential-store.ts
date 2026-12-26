@@ -483,6 +483,7 @@ export class AgentInputCredentialStore extends EventEmitter {
         return this.parseEnvelope(contents.toString("utf8")) !== undefined;
       },
     });
+    removeLegacyTemporaries(this.filePath);
     this.persistence = new WriteBehindFile(this.writer, {
       serialize: () => this.serialize(),
       onPersisted: () => { this.persistenceFailureLogged = false; },
@@ -701,6 +702,39 @@ export class AgentInputCredentialStore extends EventEmitter {
       };
     });
     if (result.outcome === "issued") this.emit("issued", result.sourceId);
+    return result;
+  }
+
+  /**
+   * Rotates the source credential and resolves once the rotation is durable.
+   * If that write fails, the rotation is rolled back so the caller's current
+   * credential keeps working: the new secret was never disclosed, and leaving
+   * it in place would lock the source out for good.
+   */
+  async refreshDurably(principal: AgentInputSourcePrincipal, input: RefreshAgentInputSource, nowMs = Date.now()): Promise<{
+    sourceId: string;
+    relaySecret: string;
+    expiresAt: number;
+    credentialGeneration: number;
+  }> {
+    const previous = this.data.sources.find((candidate) => candidate.id === principal.sourceId);
+    const before = previous ? structuredClone(previous) : undefined;
+    const result = this.refresh(principal, input, nowMs);
+    try {
+      await this.whenDurable();
+    } catch (error) {
+      if (before) {
+        this.commit((draft) => {
+          const index = draft.sources.findIndex((candidate) => candidate.id === result.sourceId);
+          // Roll back only this rotation: never a later one, and never a revocation.
+          const current = index >= 0 ? draft.sources[index] : undefined;
+          if (current && current.revokedAt === undefined && current.credentialGeneration === result.credentialGeneration) {
+            draft.sources[index] = before;
+          }
+        });
+      }
+      throw error;
+    }
     return result;
   }
 
@@ -1342,5 +1376,29 @@ const fsyncDirectory = (directory: string): void => {
     fs.fsyncSync(handle);
   } finally {
     fs.closeSync(handle);
+  }
+};
+
+/** Removes temporaries of the pre-DurableFileWriter naming (`<file>.<pid>.<hex>.tmp`) left by a crash. */
+const removeLegacyTemporaries = (filePath: string): void => {
+  const directory = path.dirname(filePath);
+  const names = [path.basename(filePath), `${path.basename(filePath)}.bak`];
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(directory);
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    for (const name of names) {
+      const match = entry.startsWith(`${name}.`) ? /^(\d+)\.[0-9a-f]{16}\.tmp$/.exec(entry.slice(name.length + 1)) : null;
+      if (!match) continue;
+      const pid = Number(match[1]);
+      let live = false;
+      if (pid !== process.pid) {
+        try { process.kill(pid, 0); live = true; } catch (error) { live = (error as NodeJS.ErrnoException).code === "EPERM"; }
+      }
+      if (!live) fs.rmSync(path.join(directory, entry), { force: true });
+    }
   }
 };

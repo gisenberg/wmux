@@ -400,6 +400,7 @@ export class WriteBehindFile {
   private lastSuccessAt?: string;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private retrying = false;
+  private lastFailure: unknown;
   private durableWaiters: Array<{ sequence: number; resolve: () => void; reject: (error: unknown) => void }> = [];
 
   constructor(
@@ -506,6 +507,12 @@ export class WriteBehindFile {
     }, (error: unknown) => {
       // A synchronous flush already committed newer content: this failure is moot.
       if (this.persistedSequence >= sequence) return;
+      // Coalesced requests share one write; count its failure once.
+      if (error === this.lastFailure) {
+        this.rejectWaiters(error, sequence);
+        return;
+      }
+      this.lastFailure = error;
       // A failing disk must never throw into callers; retry the newest content without busy-looping.
       this.recordFailure(error, sequence);
       this.retrying = true;
@@ -536,6 +543,10 @@ export class WriteBehindFile {
     const code = (error as NodeJS.ErrnoException)?.code;
     this.errorCode = typeof code === "string" && /^[A-Z0-9_]{1,32}$/.test(code) ? code : "WRITE_FAILED";
     this.options.onFailure?.(error);
+    this.rejectWaiters(error, sequence);
+  }
+
+  private rejectWaiters(error: unknown, sequence: number): void {
     const waiting = this.durableWaiters;
     this.durableWaiters = [];
     for (const waiter of waiting) {

@@ -210,10 +210,9 @@ export const agentInputRoutes: readonly ApiRoute[] = [
       const body = parse(refreshSchema, await ctx.readJsonBody(MAX_SOURCE_BODY));
       const source = ctx.deps.agentInputCredentials.sourceForPrincipal(principal);
       if (!source || !liveContext(ctx, source.context)) throw new HttpError(409, "pane_unavailable");
-      const refreshed = ctx.deps.agentInputCredentials.refresh(principal, body);
-      // The rotation must be durable before the new secret leaves, so a crash cannot revive the old one.
-      await ctx.deps.agentInputCredentials.whenDurable();
-      ctx.sendJson(200, refreshed, NO_STORE);
+      // The rotation is durable before the new secret leaves, so a crash cannot revive the old one;
+      // a failed write rolls it back so the current credential keeps working.
+      ctx.sendJson(200, await ctx.deps.agentInputCredentials.refreshDurably(principal, body), NO_STORE);
     },
   },
   {

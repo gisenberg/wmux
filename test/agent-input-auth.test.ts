@@ -823,3 +823,38 @@ test("credential commits never fsync on the event loop and are durable once when
     fs.rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test("a refresh whose write fails rolls back so the current credential keeps working", async () => {
+  const directory = privateTempDirectory(path.join(os.tmpdir(), "wmux-input-auth-refresh-rollback-"));
+  const filePath = path.join(directory, "credentials.json");
+  let fail = false;
+  const store = new AgentInputCredentialStore(filePath, {
+    hashKey: "server-key",
+    beforeRename: () => { if (fail) throw Object.assign(new Error("injected-refresh-write"), { code: "EIO" }); },
+  });
+  try {
+    const capability = store.issueRegistrationCapability(context, 1_000);
+    const registrationPrincipal = store.authenticate(capability.capability, 1_001);
+    if (registrationPrincipal?.kind !== "agent-input-registration") throw new Error("registration unavailable");
+    const exchange = store.exchange(registrationPrincipal, registration(store, registrationPrincipal, "K".repeat(43), 1_002), 1_002);
+    if (exchange.outcome !== "issued") throw new Error("source unavailable");
+    await store.whenDurable();
+    const principal = store.authenticate(exchange.relaySecret, 1_003);
+    if (principal?.kind !== "agent-input-source") throw new Error("principal unavailable");
+
+    fail = true;
+    await assert.rejects(store.refreshDurably(principal, registration(store, principal, "L".repeat(43), 1_004), 1_004),
+      /injected-refresh-write/);
+    const retained = store.authenticate(exchange.relaySecret, 1_005);
+    assert.equal(retained?.kind, "agent-input-source", "the undisclosed rotation is rolled back");
+    fail = false;
+    store.dispose();
+    const restarted = new AgentInputCredentialStore(filePath, { hashKey: "server-key" });
+    assert.equal(restarted.authenticate(exchange.relaySecret, 1_006)?.kind, "agent-input-source",
+      "the rolled-back credential is what reaches disk");
+    restarted.dispose();
+  } finally {
+    store.dispose();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
