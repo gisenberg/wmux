@@ -1310,10 +1310,91 @@ export function AppShell() {
     ? summarizeWorkspaceVersion(activeWorkspace, displayMachines)
     : undefined;
 
+  const inFlightAutoResumeKeysRef = useRef<Set<string>>(new Set());
+  const explicitActivationRef = useRef<{ paneId: string; at: number } | null>(null);
+
+  const triggerAutoResumePane = useCallback((paneId: string, hibernatedAt: string) => {
+    const resumeKey = `${paneId}:${hibernatedAt}`;
+    if (inFlightAutoResumeKeysRef.current.has(resumeKey)) return;
+    inFlightAutoResumeKeysRef.current.add(resumeKey);
+    void api.resumePaneAgent(paneId)
+      .then(async (response) => {
+        if (response.state) await refresh(response.state);
+        if (response.resumed && !response.alreadyRunning) {
+          pushToast("Resuming agy session...", "info");
+        } else if (!response.resumed && response.reason !== "not_hibernated" && response.reason !== "resume_in_progress" && response.reason !== "hibernation_in_progress") {
+          pushToast(`Could not resume agy: ${response.detail || response.reason || "unknown error"}`);
+        }
+      })
+      .catch((error) => {
+        pushToast(`Could not resume agy: ${describeActionError(error)}`);
+      })
+      .finally(() => {
+        inFlightAutoResumeKeysRef.current.delete(resumeKey);
+      });
+  }, [pushToast, refresh]);
+
+  const resumeHibernatedPaneForExplicitActivation = useCallback(
+    (workspaceId: string, tabId?: string, explicitPaneId?: string) => {
+      const workspace = store.get()?.workspaces.find((candidate) => candidate.id === workspaceId);
+      if (!workspace) return;
+      const targetTab = (tabId ? workspace.tabs.find((candidate) => candidate.id === tabId) : undefined)
+        ?? workspace.tabs.find((candidate) => candidate.id === workspace.activeTabId)
+        ?? workspace.tabs[0];
+      const targetPane = (explicitPaneId
+        ? targetTab?.panes.find((candidate) => candidate.id === explicitPaneId)
+        : undefined)
+        ?? targetTab?.panes.find((candidate) => candidate.id === targetTab.activePaneId)
+        ?? targetTab?.panes[0];
+      if (!targetPane) return;
+      if (targetPane.hibernatedAgy) {
+        explicitActivationRef.current = null;
+        triggerAutoResumePane(targetPane.id, targetPane.hibernatedAgy.hibernatedAt);
+        return;
+      }
+      // Remember this explicit activation briefly so a stale client snapshot
+      // catching up right after wake-from-sleep or WS reconnect still honors
+      // the click when the pane was already hibernated before the click.
+      explicitActivationRef.current = { paneId: targetPane.id, at: Date.now() };
+      if (serviceConnection !== "online") {
+        void refresh().catch(() => undefined);
+      }
+    },
+    [refresh, serviceConnection, store, triggerAutoResumePane],
+  );
+
+  useEffect(() => {
+    const intent = explicitActivationRef.current;
+    const hibernated = activePane?.hibernatedAgy;
+    if (!intent || !activePane || intent.paneId !== activePane.id) return;
+    if (Date.now() - intent.at > 15_000) {
+      explicitActivationRef.current = null;
+      return;
+    }
+    if (!hibernated) return;
+    const hibernatedAtMs = Date.parse(hibernated.hibernatedAt);
+    // Resume only if the pane was already hibernated before the user's explicit
+    // activation (2s guard against clock skew). A marker created afterward by
+    // the sweeper or another browser must never type into the pane on its own.
+    if (Number.isFinite(hibernatedAtMs) && hibernatedAtMs < intent.at - 2_000) {
+      explicitActivationRef.current = null;
+      triggerAutoResumePane(activePane.id, hibernated.hibernatedAt);
+    } else {
+      explicitActivationRef.current = null;
+    }
+  }, [activePane?.id, activePane?.hibernatedAgy?.hibernatedAt, triggerAutoResumePane]);
+
   const activatePaneInTab = useCallback((tabId: string, paneId: string) => {
+    const snapshot = store.get();
+    const targetWorkspace = snapshot?.workspaces.find((workspace) =>
+      workspace.tabs.some((tab) => tab.id === tabId));
+    const targetTab = targetWorkspace?.tabs.find((tab) => tab.id === tabId);
+    if (targetWorkspace && targetTab && targetTab.activePaneId !== paneId) {
+      resumeHibernatedPaneForExplicitActivation(targetWorkspace.id, tabId, paneId);
+    }
     clearBellPanes([paneId]);
     activatePane(tabId, paneId);
-  }, [activatePane, clearBellPanes]);
+  }, [activatePane, clearBellPanes, resumeHibernatedPaneForExplicitActivation, store]);
 
   const optimisticSplitPaneRequest = useCallback(async (
     tabId: string,
@@ -1438,27 +1519,22 @@ export function AppShell() {
       return;
     }
     event.preventDefault();
+    resumeHibernatedPaneForExplicitActivation(workspaceId, tabId);
     activateWorkspaceTab(workspaceId, tabId, options);
     if (mobileViewport.isMobile) collapseSidebar();
   };
 
   const activateWorkspaceFromChrome = (workspaceId: string, tabId: string) => {
-    const workspace = store.get()?.workspaces.find((candidate) => candidate.id === workspaceId);
-    if (workspace) {
-      // Resume only on this explicit activation. A marker that merely appears
-      // (the sweeper, another browser) must never type into a pane on its own.
-      const targetTab = workspace.tabs.find((candidate) => candidate.id === tabId) ?? workspace.tabs[0];
-      const targetPane = targetTab?.panes.find((candidate) => candidate.id === targetTab.activePaneId) ?? targetTab?.panes[0];
-      if (targetPane?.hibernatedAgy) {
-        triggerAutoResumePane(targetPane.id, targetPane.hibernatedAgy.hibernatedAt);
-      }
-    }
+    // Resume only on explicit activation. A marker that merely appears
+    // (the sweeper, another browser) must never type into a pane on its own.
+    resumeHibernatedPaneForExplicitActivation(workspaceId, tabId);
     activateWorkspaceTab(workspaceId, tabId, { focusTerminal: true });
     if (mobileViewport.isMobile) collapseSidebar();
   };
 
   const activateTabFromChrome = (tabId: string) => {
     if (!activeWorkspace) return;
+    resumeHibernatedPaneForExplicitActivation(activeWorkspace.id, tabId);
     activateWorkspaceTab(activeWorkspace.id, tabId);
   };
 
@@ -1659,31 +1735,6 @@ export function AppShell() {
     },
   );
 
-  const inFlightAutoResumeKeyRef = useRef<string | null>(null);
-
-  const triggerAutoResumePane = useCallback((paneId: string, hibernatedAt: string) => {
-    const resumeKey = `${paneId}:${hibernatedAt}`;
-    if (inFlightAutoResumeKeyRef.current === resumeKey) return;
-    inFlightAutoResumeKeyRef.current = resumeKey;
-    void api.resumePaneAgent(paneId)
-      .then(async (response) => {
-        if (response.state) await refresh(response.state);
-        if (response.resumed && !response.alreadyRunning) {
-          pushToast("Resuming agy session...", "info");
-        } else if (!response.resumed && response.reason !== "not_hibernated" && response.reason !== "resume_in_progress" && response.reason !== "hibernation_in_progress") {
-          pushToast(`Could not resume agy: ${response.detail || response.reason || "unknown error"}`);
-        }
-      })
-      .catch((error) => {
-        pushToast(`Could not resume agy: ${describeActionError(error)}`);
-      })
-      .finally(() => {
-        if (inFlightAutoResumeKeyRef.current === resumeKey) {
-          inFlightAutoResumeKeyRef.current = null;
-        }
-      });
-  }, [pushToast, refresh]);
-
   const hibernateWorkspace = guard(
     (workspaceId: string) => `workspace:${workspaceId}:hibernate-agy`,
     "Hibernating agy...",
@@ -1693,6 +1744,7 @@ export function AppShell() {
       const targetTab = workspace.tabs.find((candidate) => candidate.id === workspace.activeTabId) ?? workspace.tabs[0];
       const targetPane = targetTab?.panes.find((candidate) => candidate.id === targetTab.activePaneId) ?? targetTab?.panes[0];
       if (!targetPane) return;
+      explicitActivationRef.current = null;
       const response = await api.hibernatePaneAgent(targetPane.id);
       if (response.state) await refresh(response.state);
       if (response.hibernated) {
@@ -1825,7 +1877,10 @@ export function AppShell() {
     const row = displayOrderedWorkspaces[index];
     const workspace = row ? state.workspaces.find((candidate) => candidate.id === row.id) : undefined;
     const tab = workspace?.tabs.find((candidate) => candidate.id === workspace.activeTabId) ?? workspace?.tabs[0];
-    if (workspace && tab) activateWorkspaceTab(workspace.id, tab.id);
+    if (workspace && tab) {
+      resumeHibernatedPaneForExplicitActivation(workspace.id, tab.id);
+      activateWorkspaceTab(workspace.id, tab.id);
+    }
   };
 
   const activateWorkspaceRelative = (delta: number) => {
@@ -1839,7 +1894,10 @@ export function AppShell() {
   const activateTabAt = (index: number) => {
     if (!activeWorkspace) return;
     const tab = activeWorkspace.tabs[index];
-    if (tab) activateWorkspaceTab(activeWorkspace.id, tab.id);
+    if (tab) {
+      resumeHibernatedPaneForExplicitActivation(activeWorkspace.id, tab.id);
+      activateWorkspaceTab(activeWorkspace.id, tab.id);
+    }
   };
 
   const activateTabRelative = (delta: number) => {
@@ -1862,6 +1920,7 @@ export function AppShell() {
   const jumpLatestUnread = async () => {
     const latest = notifications.find((notification) => !notification.read);
     if (!latest) return;
+    resumeHibernatedPaneForExplicitActivation(latest.workspaceId, latest.tabId, latest.paneId);
     activateWorkspaceTab(latest.workspaceId, latest.tabId);
     await activatePaneInTab(latest.tabId, latest.paneId);
     if (latest.href && latest.agentInputRequestId) {
@@ -2256,7 +2315,10 @@ export function AppShell() {
                 title: `Open workspace: ${workspace.name}`,
                 subtitle: host,
                 section: "Workspaces",
-                run: () => activateWorkspaceTab(workspace.id, activeWorkspaceTab.id),
+                run: () => {
+                  resumeHibernatedPaneForExplicitActivation(workspace.id, activeWorkspaceTab.id);
+                  activateWorkspaceTab(workspace.id, activeWorkspaceTab.id);
+                },
                 keywords: [host, workspace.descriptor ?? ""],
               },
             ]
@@ -2266,7 +2328,10 @@ export function AppShell() {
           title: `Open tab: ${tab.title}`,
           subtitle: workspace.name,
           section: "Tabs",
-          run: () => activateWorkspaceTab(workspace.id, tab.id),
+          run: () => {
+            resumeHibernatedPaneForExplicitActivation(workspace.id, tab.id);
+            activateWorkspaceTab(workspace.id, tab.id);
+          },
           keywords: [host],
         }));
         return [...workspaceCommand, ...tabCommands];
@@ -2288,6 +2353,7 @@ export function AppShell() {
       : base;
     const sessions = state ? buildSessionRows(state, displayMachines) : [];
     const openSession = (row: AgentFleetRow) => {
+      resumeHibernatedPaneForExplicitActivation(row.workspaceId, row.tabId, row.paneId);
       activateWorkspaceTab(row.workspaceId, row.tabId);
       void activatePaneInTab(row.tabId, row.paneId);
     };
@@ -2319,6 +2385,7 @@ export function AppShell() {
     useAutomaticWorkspaceName,
     useAutomaticTabName,
     requestTerminalFocus,
+    resumeHibernatedPaneForExplicitActivation,
     displayMachines,
     machines,
     targetMachineId,
@@ -2719,6 +2786,7 @@ export function AppShell() {
                       onClosePane={requestClosePaneInTab}
                       onDismissMedia={dismissMedia}
                       onOpenLink={handleOpenTerminalLink}
+                      onResumePaneAgy={triggerAutoResumePane}
                       runsByPaneId={latestRunByPaneId}
                       pendingPaneLabels={pendingPaneLabels}
                     />
@@ -2822,6 +2890,7 @@ export function AppShell() {
           onClose={() => setAgentFleetOpen(false)}
           onOpenSession={(row: AgentFleetRow) => {
             if (!fleetDocked || mobileViewport.isMobile) setAgentFleetOpen(false);
+            resumeHibernatedPaneForExplicitActivation(row.workspaceId, row.tabId, row.paneId);
             activateWorkspaceTab(row.workspaceId, row.tabId);
             void activatePaneInTab(row.tabId, row.paneId);
           }}
@@ -2898,6 +2967,7 @@ export function AppShell() {
           workspaces={state.workspaces}
           onClose={() => setCodexTasksOpen(false)}
           onOpenTarget={(target) => {
+            resumeHibernatedPaneForExplicitActivation(target.workspaceId, target.tabId, target.paneId);
             activateWorkspaceTab(target.workspaceId, target.tabId);
             void activatePaneInTab(target.tabId, target.paneId);
             setCodexTasksOpen(false);

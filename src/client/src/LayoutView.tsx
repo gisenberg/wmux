@@ -28,6 +28,7 @@ interface Props {
   onBell: (paneId: string) => void;
   onDismissMedia: (mediaId: string) => void;
   onOpenLink?: (url: string) => boolean;
+  onResumePaneAgy?: (paneId: string, hibernatedAt: string) => void;
 }
 
 // Memoized: bootstrap resyncs preserve object identity for unchanged tabs
@@ -59,6 +60,7 @@ export const LayoutView = memo(function LayoutView({
   onBell,
   onDismissMedia,
   onOpenLink,
+  onResumePaneAgy,
 }: Props) {
   const [draftRatios, setDraftRatios] = useState<Record<string, number>>({});
   const dragRef = useRef<{
@@ -149,6 +151,7 @@ export const LayoutView = memo(function LayoutView({
           onBell={onBell}
           onDismissMedia={onDismissMedia}
           onOpenLink={onOpenLink}
+          onResumePaneAgy={onResumePaneAgy}
         />
       );
     }
@@ -210,6 +213,7 @@ interface LayoutPaneProps {
   onBell: (paneId: string) => void;
   onDismissMedia: (mediaId: string) => void;
   onOpenLink?: (url: string) => boolean;
+  onResumePaneAgy?: (paneId: string, hibernatedAt: string) => void;
 }
 
 // Bridges the tab-level callbacks to TerminalPane's pane-scoped props with
@@ -241,6 +245,7 @@ const LayoutPane = memo(function LayoutPane({
   onBell,
   onDismissMedia,
   onOpenLink,
+  onResumePaneAgy,
 }: LayoutPaneProps) {
   const paneId = pane.id;
   const onActivate = useCallback(() => onActivatePane(tabId, paneId), [onActivatePane, tabId, paneId]);
@@ -250,6 +255,10 @@ const LayoutPane = memo(function LayoutPane({
   );
   const onClose = useCallback(() => onClosePane(tabId, paneId), [onClosePane, tabId, paneId]);
   const onPaneBell = useCallback(() => onBell(paneId), [onBell, paneId]);
+  const hibernatedAt = pane.hibernatedAgy?.hibernatedAt;
+  const onResumeAgy = useCallback(() => {
+    if (hibernatedAt) onResumePaneAgy?.(paneId, hibernatedAt);
+  }, [hibernatedAt, onResumePaneAgy, paneId]);
   return (
     <TerminalPane
       pane={pane}
@@ -276,6 +285,7 @@ const LayoutPane = memo(function LayoutPane({
       onBell={onPaneBell}
       onDismissMedia={onDismissMedia}
       onOpenLink={onOpenLink}
+      onResumeAgy={onResumePaneAgy ? onResumeAgy : undefined}
     />
   );
 });
