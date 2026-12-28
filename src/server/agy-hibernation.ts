@@ -1298,9 +1298,18 @@ export class AgyHibernationService {
           const tmuxInfo = await this.getTmuxPaneInfo(durableSessionName(pane.id));
           if (!tmuxInfo) continue;
           const existingAgy = await this.findDirectAgyChild(tmuxInfo.panePid);
-          if (existingAgy) {
-            this.state.setPaneHibernatedAgy(pane.id, undefined);
+          if (!existingAgy) continue;
+          // The probes awaited: clear only the marker that was observed, and
+          // never while a hibernate or resume now owns the pane.
+          const current = this.state.findPane(pane.id)?.hibernatedAgy;
+          if (
+            this.busyReason(pane.id)
+            || current?.hibernatedAt !== pane.hibernatedAgy.hibernatedAt
+            || current.conversationId !== pane.hibernatedAgy.conversationId
+          ) {
+            continue;
           }
+          this.state.setPaneHibernatedAgy(pane.id, undefined);
         }
       }
     }
