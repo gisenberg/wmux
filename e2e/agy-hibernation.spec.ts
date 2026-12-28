@@ -134,9 +134,20 @@ test("sidebar hibernate and click-to-resume flows work for inactive and active w
     await page.waitForTimeout(300);
     expect(resumeRequests.filter((id) => id === paneB).length).toBe(1);
 
-    // Clicking Workspace B again in the sidebar wakes it up!
-    await clickRow(rowB, "left");
+    // The in-pane sleeping banner is visible and lets the user resume in one click!
+    const banner = page.getByRole("region", { name: "Hibernated agy session" });
+    await expect(banner).toBeVisible();
+    await banner.getByRole("button", { name: "[RESUME AGY]" }).click();
     await expect.poll(() => resumeRequests.filter((id) => id === paneB).length).toBe(2);
+    await expect(rowB).not.toHaveAttribute("data-agent-status", "hibernated");
+    await expect(banner).toHaveCount(0);
+
+    // Hibernate ACTIVE Workspace B again -> clicking Workspace B in the sidebar also wakes it up!
+    await clickRow(rowB, "right");
+    await page.getByRole("menuitem", { name: /Hibernate agy/i }).click();
+    await expect(rowB).toHaveAttribute("data-agent-status", "hibernated");
+    await clickRow(rowB, "left");
+    await expect.poll(() => resumeRequests.filter((id) => id === paneB).length).toBe(3);
     await expect(rowB).not.toHaveAttribute("data-agent-status", "hibernated");
 
     // 3. Hibernate INACTIVE Workspace A -> right-click -> Resume agy wakes it directly
@@ -147,6 +158,45 @@ test("sidebar hibernate and click-to-resume flows work for inactive and active w
     await page.getByRole("menuitem", { name: /Resume agy/i }).click();
     await expect.poll(() => resumeRequests.filter((id) => id === paneA).length).toBe(1);
     await expect(rowA).not.toHaveAttribute("data-agent-status", "hibernated");
+
+    // 4. Stale-snapshot wake-from-sleep race: click Workspace A BEFORE the browser knows it was
+    // hibernated hours ago, then simulate visibilitychange resync delivering the pre-click marker.
+    await clickRow(rowA, "left");
+    expect(resumeRequests.filter((id) => id === paneA).length).toBe(1);
+    hibernatedPanes.set(paneA, {
+      conversationId: `conv-${paneA}`,
+      hibernatedAt: new Date(Date.now() - 60_000).toISOString(),
+    });
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event("online"));
+    });
+    await expect.poll(() => resumeRequests.filter((id) => id === paneA).length).toBe(2);
+    await expect(rowA).not.toHaveAttribute("data-agent-status", "hibernated");
+
+    // 5. Safety invariant: a marker created AFTER the user clicked (e.g. sweeper or another
+    // browser hibernating the active pane) must NOT auto-resume on resync.
+    await clickRow(rowB, "left");
+    hibernatedPanes.set(paneB, {
+      conversationId: `conv-${paneB}`,
+      hibernatedAt: new Date(Date.now() + 5_000).toISOString(),
+    });
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event("online"));
+    });
+    await expect(rowB).toHaveAttribute("data-agent-status", "hibernated");
+    await expect(banner).toBeVisible();
+    await page.waitForTimeout(300);
+    expect(resumeRequests.filter((id) => id === paneB).length).toBe(3);
+
+    // 6. Command palette navigation to sleeping Workspace B also triggers auto-resume!
+    await clickRow(rowA, "left");
+    await page.keyboard.press("Control+K");
+    const palette = page.getByRole("dialog", { name: "Command palette" });
+    const search = palette.getByPlaceholder("Search commands, workspaces, tabs, hosts");
+    await search.fill(`Open workspace: ${workspaceB.name}`);
+    await search.press("Enter");
+    await expect.poll(() => resumeRequests.filter((id) => id === paneB).length).toBe(4);
+    await expect(rowB).not.toHaveAttribute("data-agent-status", "hibernated");
   } finally {
     if (workspaceB) await request.delete(`/api/workspaces/${workspaceB.id}`).catch(() => {});
     if (workspaceA) await request.delete(`/api/workspaces/${workspaceA.id}`).catch(() => {});

@@ -688,3 +688,52 @@ test("HTTP hibernate and resume routes persist and clear hibernatedAgy", async (
     }
   });
 });
+
+test("sweepIdlePanes reconciles stale hibernatedAgy when agy is manually resumed", async () => {
+  await withFixture(async ({ state, settings, paneId }) => {
+    state.setPaneHibernatedAgy(paneId, {
+      conversationId: "conv-1234-abcd",
+      hibernatedAt: "2026-12-26T20:22:47.102Z",
+      cwd: "/tmp",
+    });
+    let agyRunning = false;
+    const service = new AgyHibernationService(state, settings, () => localMachines, idleDeps({
+      findDirectAgyChild: async () => (agyRunning ? { pid: 2222, startTime: "99999" } : null),
+      connectedEventClients: () => 1,
+    }));
+
+    // While agy is still stopped, the marker stays intact.
+    assert.deepEqual(await service.sweepIdlePanes(), []);
+    assert.equal(state.findPane(paneId)?.hibernatedAgy?.conversationId, "conv-1234-abcd");
+
+    // Once the user manually runs agy (e.g. Up+Enter in the shell), the sweep clears the stale marker.
+    agyRunning = true;
+    assert.deepEqual(await service.sweepIdlePanes(), []);
+    assert.equal(state.findPane(paneId)?.hibernatedAgy, undefined);
+  });
+});
+
+test("sweepIdlePanes keeps a marker replaced while its probes were in flight", async () => {
+  await withFixture(async ({ state, settings, paneId }) => {
+    state.setPaneHibernatedAgy(paneId, {
+      conversationId: "conv-1234-abcd",
+      hibernatedAt: "2026-12-26T20:22:47.102Z",
+      cwd: "/tmp",
+    });
+    const replacement = {
+      conversationId: "conv-5678-efgh",
+      hibernatedAt: "2026-12-26T21:00:00.000Z",
+      cwd: "/tmp",
+    };
+    const service = new AgyHibernationService(state, settings, () => localMachines, idleDeps({
+      findDirectAgyChild: async () => {
+        state.setPaneHibernatedAgy(paneId, replacement);
+        return { pid: 2222, startTime: "99999" };
+      },
+      connectedEventClients: () => 1,
+    }));
+
+    assert.deepEqual(await service.sweepIdlePanes(), []);
+    assert.deepEqual(state.findPane(paneId)?.hibernatedAgy, replacement);
+  });
+});

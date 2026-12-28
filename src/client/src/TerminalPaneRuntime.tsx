@@ -157,6 +157,7 @@ export interface TerminalPaneProps {
   onBell: () => void;
   onDismissMedia: (mediaId: string) => void;
   onOpenLink?: (url: string) => boolean;
+  onResumeAgy?: () => void;
 }
 
 const modalOwnsFocus = (): boolean =>
@@ -189,6 +190,7 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
   onBell,
   onDismissMedia,
   onOpenLink,
+  onResumeAgy,
 }: TerminalPaneProps) {
   const colorScheme = useColorScheme();
   const colorSchemeRef = useRef(colorScheme);
@@ -241,7 +243,14 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
   const [mobilePasteReading, setMobilePasteReading] = useState(false);
   const [tappedTerminalLink, setTappedTerminalLink] = useState<string | null>(null);
   const [linkContextMenu, setLinkContextMenu] = useState<{ url: string; x: number; y: number } | null>(null);
+  const [dismissedHibernatedAt, setDismissedHibernatedAt] = useState<string | null>(null);
   const visibleMediaItems = mediaItems;
+  const showHibernatedBanner = Boolean(
+    pane.hibernatedAgy
+    && onResumeAgy
+    && !tappedTerminalLink
+    && dismissedHibernatedAt !== pane.hibernatedAgy.hibernatedAt,
+  );
 
   useEffect(() => {
     if (!tappedTerminalLink) return;
@@ -2272,7 +2281,7 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
         onPointerDown={(event) => {
           if (
             event.target instanceof Element &&
-            event.target.closest(".terminal-link-banner, .terminal-link-context-menu")
+            event.target.closest(".terminal-link-banner, .terminal-link-context-menu, .terminal-hibernated-banner")
           ) {
             return;
           }
@@ -2294,6 +2303,29 @@ export const TerminalPaneRuntime = memo(function TerminalPaneRuntime({
           <div className="terminal-startup-status" role="status" aria-live="polite">
             <span className="terminal-startup-spinner" aria-hidden="true" />
             <span>{pendingLabel ?? startupLabel}</span>
+          </div>
+        ) : null}
+        {showHibernatedBanner && pane.hibernatedAgy ? (
+          <div className="terminal-hibernated-banner" role="region" aria-label="Hibernated agy session">
+            <button
+              type="button"
+              className="terminal-hibernated-resume"
+              onClick={() => {
+                onResumeAgy?.();
+                terminalRef.current?.focus();
+              }}
+            >
+              [RESUME AGY]
+            </button>
+            <span className="terminal-hibernated-copy">☾ agy session hibernated</span>
+            <button
+              type="button"
+              className="terminal-hibernated-dismiss"
+              aria-label="Dismiss hibernated banner"
+              onClick={() => setDismissedHibernatedAt(pane.hibernatedAgy?.hibernatedAt ?? null)}
+            >
+              [×]
+            </button>
           </div>
         ) : null}
         {tappedTerminalLink ? (

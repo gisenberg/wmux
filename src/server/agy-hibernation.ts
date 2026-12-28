@@ -1285,10 +1285,38 @@ export class AgyHibernationService {
   }
 
   async sweepIdlePanes(nowMs = this.now()): Promise<Array<{ paneId: string; conversationId: string }>> {
+    const snapshot = this.state.snapshot();
+    const machines = this.currentMachines();
+    // Reconcile stale hibernation markers when the user manually resumed agy
+    // (e.g. Up+Enter in the shell) without emitting an agent event yet.
+    for (const workspace of snapshot.workspaces) {
+      for (const tab of workspace.tabs) {
+        for (const pane of tab.panes) {
+          if (!pane.hibernatedAgy || this.busyReason(pane.id)) continue;
+          const machine = machines.find((candidate) => candidate.id === pane.machineId);
+          if (!machine || machine.kind !== "local") continue;
+          const tmuxInfo = await this.getTmuxPaneInfo(durableSessionName(pane.id));
+          if (!tmuxInfo) continue;
+          const existingAgy = await this.findDirectAgyChild(tmuxInfo.panePid);
+          if (!existingAgy) continue;
+          // The probes awaited: clear only the marker that was observed, and
+          // never while a hibernate or resume now owns the pane.
+          const current = this.state.findPane(pane.id)?.hibernatedAgy;
+          if (
+            this.busyReason(pane.id)
+            || current?.hibernatedAt !== pane.hibernatedAgy.hibernatedAt
+            || current.conversationId !== pane.hibernatedAgy.conversationId
+          ) {
+            continue;
+          }
+          this.state.setPaneHibernatedAgy(pane.id, undefined);
+        }
+      }
+    }
+
     const thresholdHours = this.settings.snapshot().agyAutoHibernateHours;
     if (!thresholdHours || thresholdHours <= 0) return [];
     const thresholdMs = thresholdHours * 60 * 60 * 1000;
-    const snapshot = this.state.snapshot();
     const hasConnectedClients = this.connectedEventClients() > 0;
     const hibernated: Array<{ paneId: string; conversationId: string }> = [];
 

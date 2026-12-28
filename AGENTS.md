@@ -249,7 +249,9 @@ Keep websocket, media, clipboard, hook, and run endpoints behind the same networ
 - `AgyHibernationService` in `src/server/agy-hibernation.ts` hibernates idle local tmux `agy` panes.
   Keep every eligibility signal fail-closed (an unreadable database, observer, or process is never idle), re-verify the PID, start time, command, and pane parentage synchronously immediately before any signal, and serialize hibernate and resume per pane.
   Resume types into the pane only while the shell owns the terminal foreground outside copy mode and the alternate screen, and only after an explicit user activation; a marker update must never resume by itself.
-  Only an active `agy` event newer than `hibernatedAt` clears the marker.
+  Every client navigation path routes through `resumeHibernatedPaneForExplicitActivation` in `AppShell.tsx`.
+  A marker that arrives within 15 seconds of an explicit activation resumes only when its `hibernatedAt` predates that activation, so a stale snapshot after wake or reconnect still honors the click while a marker created afterward never resumes.
+  The marker clears only on an active `agy` event newer than `hibernatedAt`, a successful resume, or a sweep or resume that finds a live `agy` already running in the pane; the sweep clears only the exact marker it observed and never while a hibernate or resume owns the pane.
 - `wmux-hooks install prime-agent` writes an auto-loaded managed extension under `~/.prime/agent/extensions` and preserves an unmanaged extension at the managed path.
   It reports a pane as running while either the root turn or any nested RLM descendant is active; an idle pane with any active Prime heartbeat schedule uses distinct scheduler-presence metadata and a red heart pulse, while delivered heartbeat turns use the ordinary working state.
   Prime 0.7.1 exposes no extension catalog event, so the managed extension reconciles its owner-only per-session `scheduled-jobs.json` artifact with a directory watcher and polling fallback, and must retain the last known state on transient or unknown data.
