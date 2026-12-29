@@ -805,6 +805,27 @@ test("terminal link detection recognizes common audio file paths for the side-pa
   }
 });
 
+test("terminal link detection recognizes common video file paths for the side-panel player", () => {
+  const buffer = makeBuffer([
+    { text: "Rendered /tmp/out/clip.mp4 ./captures/demo.webm ~/Videos/phone.mov clips/shot.mkv ./demo.m4v and out/test.ogv", cols: 140 },
+  ], 140);
+  const links = findTerminalUrlLinks(buffer, 0, { cwd: "/home/iceparrot/game", localFiles: true });
+  assert.deepEqual(
+    links.map((m) => m.text),
+    [
+      "file:///tmp/out/clip.mp4",
+      "file:///home/iceparrot/game/captures/demo.webm",
+      "file:///home/iceparrot/Videos/phone.mov",
+      "file:///home/iceparrot/game/clips/shot.mkv",
+      "file:///home/iceparrot/game/demo.m4v",
+      "file:///home/iceparrot/game/out/test.ogv",
+    ],
+  );
+  for (const link of links) {
+    assert.equal(isSidePanelLinkUrl(link.text), true);
+  }
+});
+
 test("terminal link detection reassembles local file paths and URLs wrapped inside box-drawing table cells", () => {
   const tableLines = [
     " Context                        │ Theme & Instrumentation          │ Mastered Loop File                      │ Length / Loudness",
