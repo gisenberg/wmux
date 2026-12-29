@@ -2,13 +2,18 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   clampSeekTime,
+  describeVideoDecodeError,
+  formatVideoCodecLabel,
   formatVideoResolution,
   formatVideoTime,
   nextVideoPlaybackRate,
   stepFrameTime,
   VIDEO_PLAYBACK_RATES,
 } from "../src/client/src/video-preview.js";
-import { parseByteRange } from "../src/server/routes/file-preview-routes.js";
+import {
+  detectVideoCodecFromBuffer,
+  parseByteRange,
+} from "../src/server/routes/file-preview-routes.js";
 
 test("video preview helpers format time, resolution, playback rates, and frame stepping", () => {
   assert.equal(formatVideoTime(0), "0:00");
@@ -32,6 +37,30 @@ test("video preview helpers format time, resolution, playback rates, and frame s
   assert.ok(Math.abs(forward - (1 + 1 / 30)) < 1e-6);
   assert.equal(stepFrameTime(0.01, -1, 10, 30), 0);
   assert.equal(stepFrameTime(9.99, 1, 10, 30), 10);
+
+  assert.equal(formatVideoCodecLabel("avc1"), "H.264");
+  assert.equal(formatVideoCodecLabel("avc1-444"), "H.264 4:4:4");
+  assert.equal(formatVideoCodecLabel("mp4v"), "MPEG-4 (mp4v)");
+  assert.equal(formatVideoCodecLabel("vp09"), "VP9");
+  assert.equal(formatVideoCodecLabel(undefined), "");
+
+  assert.match(describeVideoDecodeError("MP4", "video/mp4", "mp4v"), /MPEG-4 Part 2 \(mp4v\).*H\.264.*above/i);
+  assert.match(describeVideoDecodeError("MP4", "video/mp4", "avc1-444"), /yuv420p.*above/i);
+  assert.match(describeVideoDecodeError("MP4", "video/mp4", "hev1"), /HEVC.*above/i);
+  assert.match(describeVideoDecodeError("AVI", "video/x-msvideo"), /download button above/i);
+});
+
+test("detectVideoCodecFromBuffer identifies ISO-BMFF and Matroska/WebM video codecs", () => {
+  const avcBaseline = Buffer.concat([Buffer.from("....avcC"), Buffer.from([1, 66, 192, 40])]);
+  const avcHigh444 = Buffer.concat([Buffer.from("....avcC"), Buffer.from([1, 244, 0, 40])]);
+  assert.equal(detectVideoCodecFromBuffer(avcBaseline, ".mp4"), "avc1");
+  assert.equal(detectVideoCodecFromBuffer(avcHigh444, ".mp4"), "avc1-444");
+  assert.equal(detectVideoCodecFromBuffer(Buffer.from("....mp4v...."), ".mp4"), "mp4v");
+  assert.equal(detectVideoCodecFromBuffer(Buffer.from("....hvc1...."), ".mov"), "hev1");
+  assert.equal(detectVideoCodecFromBuffer(Buffer.from("....V_VP9..."), ".webm"), "vp09");
+  assert.equal(detectVideoCodecFromBuffer(Buffer.from("....V_VP8..."), ".webm"), "vp08");
+  assert.equal(detectVideoCodecFromBuffer(Buffer.from("....V_AV1..."), ".mkv"), "av01");
+  assert.equal(detectVideoCodecFromBuffer(Buffer.from("OggS..theora"), ".ogv"), "theora");
 });
 
 test("parseByteRange handles valid, open-ended, suffix, multi-range, and unsatisfiable HTTP Range headers", () => {

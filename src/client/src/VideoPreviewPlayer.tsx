@@ -23,6 +23,8 @@ import {
 } from "lucide-react";
 import {
   clampSeekTime,
+  describeVideoDecodeError,
+  formatVideoCodecLabel,
   formatVideoResolution,
   formatVideoTime,
   nextVideoPlaybackRate,
@@ -34,6 +36,7 @@ export interface VideoPreviewPlayerProps {
   name: string;
   ext: string;
   mimeType: string;
+  videoCodec?: string;
   bytesLabel: string;
   realPath: string;
 }
@@ -43,6 +46,7 @@ export const VideoPreviewPlayer = memo(function VideoPreviewPlayer({
   name,
   ext,
   mimeType,
+  videoCodec,
   bytesLabel,
   realPath,
 }: VideoPreviewPlayerProps) {
@@ -234,6 +238,7 @@ export const VideoPreviewPlayer = memo(function VideoPreviewPlayer({
   };
 
   const formatLabel = (ext ? ext.replace(/^\./, "") : mimeType.split("/")[1] || "video").toUpperCase();
+  const codecLabel = formatVideoCodecLabel(videoCodec);
   const resolutionLabel = dimensions
     ? formatVideoResolution(dimensions.width, dimensions.height)
     : "";
@@ -261,6 +266,9 @@ export const VideoPreviewPlayer = memo(function VideoPreviewPlayer({
             </strong>
             <div className="preview-video-badges">
               <span className="preview-video-badge">{formatLabel}</span>
+              {codecLabel ? (
+                <span className="preview-video-badge">{codecLabel}</span>
+              ) : null}
               <span className="preview-video-badge">{bytesLabel}</span>
               {resolutionLabel ? (
                 <span className="preview-video-badge">{resolutionLabel}</span>
@@ -311,9 +319,7 @@ export const VideoPreviewPlayer = memo(function VideoPreviewPlayer({
             onEnded={() => setPlaying(false)}
             onError={() => {
               setPlaying(false);
-              setPlaybackError(
-                `This browser cannot decode ${formatLabel} (${mimeType}). You can still download the file below.`,
-              );
+              setPlaybackError(describeVideoDecodeError(formatLabel, mimeType, videoCodec));
             }}
           />
         </div>

@@ -60,6 +60,9 @@ test("file preview routes require auth and serve text, markdown, images, svg, pd
   const mp4Bytes = Buffer.from("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz", "binary");
   fs.writeFileSync(mp4File, mp4Bytes);
 
+  const mp4vFile = path.join(directory, "legacy-opencv.mp4");
+  fs.writeFileSync(mp4vFile, Buffer.concat([Buffer.alloc(1024, 0x20), Buffer.from("moov....mp4v....", "binary")]));
+
   const webmFile = path.join(directory, "clip.webm");
   const webmBytes = Buffer.from("\x1a\x45\xdf\xa3webm-payload", "binary");
   fs.writeFileSync(webmFile, webmBytes);
@@ -266,6 +269,15 @@ test("file preview routes require auth and serve text, markdown, images, svg, pd
     });
     assert.equal(badRangeRes.status, 416);
     assert.equal(badRangeRes.headers.get("content-range"), `bytes */${mp4Bytes.length}`);
+
+    // Video metadata sniffs container codec tags (e.g. legacy mp4v).
+    const mp4vMetaRes = await fetch(`${baseUrl}/api/file-preview?path=${encodeURIComponent(mp4vFile)}`, {
+      headers: authHeader,
+    });
+    assert.equal(mp4vMetaRes.status, 200);
+    const mp4vMeta = await mp4vMetaRes.json() as Record<string, unknown>;
+    assert.equal(mp4vMeta.kind, "video");
+    assert.equal(mp4vMeta.videoCodec, "mp4v");
 
     // Binary file sniff.
     const binRes = await fetch(`${baseUrl}/api/file-preview?path=${encodeURIComponent(binFile)}`, {

@@ -136,6 +136,7 @@ export type FilePreviewPayload =
       ext: string;
       bytes: number;
       mimeType: string;
+      videoCodec?: string;
     };
 
 const responseError = async (response: Response): Promise<Error> => {

@@ -14,6 +14,7 @@ const MAX_PDF_PREVIEW_BYTES = 50 * 1024 * 1024;
 const MAX_AUDIO_PREVIEW_BYTES = 100 * 1024 * 1024;
 const MAX_VIDEO_PREVIEW_BYTES = 500 * 1024 * 1024;
 const BINARY_SNIFF_BYTES = 8 * 1024;
+const VIDEO_CODEC_SNIFF_BYTES = 256 * 1024;
 
 const IMAGE_MIME_BY_EXT: Record<string, string> = {
   ".png": "image/png",
@@ -53,6 +54,76 @@ const VIDEO_MIME_BY_EXT: Record<string, string> = {
   ".mpeg": "video/mpeg",
   ".mpg": "video/mpeg",
   ".3gp": "video/3gpp",
+};
+
+const ISO_BMFF_EXTS = new Set([".mp4", ".m4v", ".mov", ".3gp"]);
+const MATROSKA_EXTS = new Set([".webm", ".mkv"]);
+
+/**
+ * Best-effort, zero-dependency video codec sniffer from container headers/trailers.
+ * Distinguishes browser-compatible codecs (H.264/avc1, VP9, VP8, AV1) from
+ * commonly unplayable ones (MPEG-4 Part 2 `mp4v`, H.264 High 4:4:4 `yuv444p`, HEVC).
+ */
+export const detectVideoCodecFromBuffer = (buffer: Buffer, ext: string): string | undefined => {
+  const lowerExt = ext.toLowerCase();
+  if (ISO_BMFF_EXTS.has(lowerExt)) {
+    const avccIndex = buffer.indexOf("avcC");
+    if (avccIndex !== -1 && avccIndex + 5 < buffer.length) {
+      // ISO/IEC 14496-15 AVCDecoderConfigurationRecord: [version, profile_idc, ...]
+      const profileIdc = buffer[avccIndex + 5];
+      if (profileIdc === 244) return "avc1-444";
+      return "avc1";
+    }
+    if (buffer.indexOf("avc1") !== -1 || buffer.indexOf("avc3") !== -1) return "avc1";
+    if (buffer.indexOf("av01") !== -1) return "av01";
+    if (buffer.indexOf("vp09") !== -1) return "vp09";
+    if (buffer.indexOf("vp08") !== -1) return "vp08";
+    if (buffer.indexOf("hvc1") !== -1 || buffer.indexOf("hev1") !== -1) return "hev1";
+    if (buffer.indexOf("mp4v") !== -1) return "mp4v";
+    return undefined;
+  }
+  if (MATROSKA_EXTS.has(lowerExt)) {
+    if (buffer.indexOf("V_VP9") !== -1) return "vp09";
+    if (buffer.indexOf("V_VP8") !== -1) return "vp08";
+    if (buffer.indexOf("V_AV1") !== -1) return "av01";
+    if (buffer.indexOf("V_MPEG4/ISO/AVC") !== -1) return "avc1";
+    if (buffer.indexOf("V_MPEGH/ISO/HEVC") !== -1) return "hev1";
+    if (buffer.indexOf("V_MPEG4/ISO/ASP") !== -1 || buffer.indexOf("V_MPEG4/ISO/SP") !== -1) {
+      return "mp4v";
+    }
+    return undefined;
+  }
+  if (lowerExt === ".ogv") {
+    if (buffer.indexOf("theora") !== -1) return "theora";
+    return undefined;
+  }
+  return undefined;
+};
+
+const sniffVideoCodec = async (filePath: string, size: number, ext: string): Promise<string | undefined> => {
+  if (size <= 0) return undefined;
+  let handle: fs.promises.FileHandle | undefined;
+  try {
+    handle = await fs.promises.open(filePath, "r");
+    const headLen = Math.min(size, VIDEO_CODEC_SNIFF_BYTES);
+    const headBuf = Buffer.allocUnsafe(headLen);
+    const headRead = await handle.read(headBuf, 0, headLen, 0);
+    const headCodec = detectVideoCodecFromBuffer(headBuf.subarray(0, headRead.bytesRead), ext);
+    if (headCodec) return headCodec;
+
+    // Non-faststart MP4/MOV files place the `moov` atom (containing stsd/avcC/mp4v) at EOF.
+    if (size > headLen) {
+      const tailLen = Math.min(size - headLen, VIDEO_CODEC_SNIFF_BYTES);
+      const tailBuf = Buffer.allocUnsafe(tailLen);
+      const tailRead = await handle.read(tailBuf, 0, tailLen, size - tailLen);
+      return detectVideoCodecFromBuffer(tailBuf.subarray(0, tailRead.bytesRead), ext);
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
 };
 
 export type ParsedByteRange =
@@ -256,6 +327,7 @@ export const filePreviewRoutes: readonly ApiRoute[] = [
         if (file.stat.size > MAX_VIDEO_PREVIEW_BYTES) {
           throw new HttpError(413, "file_too_large");
         }
+        const videoCodec = await sniffVideoCodec(file.realPath, file.stat.size, file.ext);
         sendJson(
           200,
           {
@@ -266,6 +338,7 @@ export const filePreviewRoutes: readonly ApiRoute[] = [
             ext: file.ext,
             bytes: file.stat.size,
             mimeType: videoMime,
+            ...(videoCodec ? { videoCodec } : {}),
           },
           { "cache-control": "no-store", "x-content-type-options": "nosniff" },
         );

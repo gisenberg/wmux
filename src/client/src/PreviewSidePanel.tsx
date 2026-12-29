@@ -1273,6 +1273,7 @@ export const PreviewSidePanel = memo(function PreviewSidePanel({
             name={filePayload.name}
             ext={filePayload.ext}
             mimeType={filePayload.mimeType}
+            videoCodec={filePayload.videoCodec}
             bytesLabel={formatByteSize(filePayload.bytes)}
             realPath={filePayload.realPath}
           />

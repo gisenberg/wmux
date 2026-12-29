@@ -36,3 +36,34 @@ export const stepFrameTime = (
   const base = Number.isFinite(currentTime) ? currentTime : 0;
   return clampSeekTime(base + delta, duration);
 };
+
+export const formatVideoCodecLabel = (codec?: string): string => {
+  switch (codec) {
+    case "avc1": return "H.264";
+    case "avc1-444": return "H.264 4:4:4";
+    case "hev1": return "HEVC";
+    case "vp09": return "VP9";
+    case "vp08": return "VP8";
+    case "av01": return "AV1";
+    case "mp4v": return "MPEG-4 (mp4v)";
+    case "theora": return "Theora";
+    default: return codec ? codec.toUpperCase() : "";
+  }
+};
+
+export const describeVideoDecodeError = (
+  formatLabel: string,
+  mimeType: string,
+  codec?: string,
+): string => {
+  if (codec === "mp4v") {
+    return "This browser cannot decode MPEG-4 Part 2 (mp4v). Re-encode as H.264 (avc1, yuv420p) or WebM (VP9/VP8), or save the file using the download button above.";
+  }
+  if (codec === "avc1-444") {
+    return "This browser cannot decode H.264 High 4:4:4 (yuv444p). Re-encode with -pix_fmt yuv420p, or save the file using the download button above.";
+  }
+  if (codec === "hev1") {
+    return "This browser cannot decode HEVC (H.265). Re-encode as H.264 (avc1, yuv420p) or WebM (VP9/AV1), or save the file using the download button above.";
+  }
+  return `This browser cannot decode ${formatLabel} (${mimeType}). You can still save the file using the download button above.`;
+};
