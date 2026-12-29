@@ -56,6 +56,29 @@ test("file preview routes require auth and serve text, markdown, images, svg, pd
   const m4aFile = path.join(directory, "voice.m4a");
   fs.writeFileSync(m4aFile, Buffer.from("\x00\x00\x00\x18ftypM4A ", "binary"));
 
+  const mp4File = path.join(directory, "capture.mp4");
+  const mp4Bytes = Buffer.from("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz", "binary");
+  fs.writeFileSync(mp4File, mp4Bytes);
+
+  const mp4vFile = path.join(directory, "legacy-opencv.mp4");
+  fs.writeFileSync(mp4vFile, Buffer.concat([Buffer.alloc(1024, 0x20), Buffer.from("moov....mp4v....", "binary")]));
+
+  const webmFile = path.join(directory, "clip.webm");
+  const webmBytes = Buffer.from("\x1a\x45\xdf\xa3webm-payload", "binary");
+  fs.writeFileSync(webmFile, webmBytes);
+
+  const movFile = path.join(directory, "phone.mov");
+  fs.writeFileSync(movFile, Buffer.from("\x00\x00\x00\x14ftypqt  ", "binary"));
+
+  const mkvFile = path.join(directory, "recording.mkv");
+  fs.writeFileSync(mkvFile, Buffer.from("\x1a\x45\xdf\xa3matroska", "binary"));
+
+  const ogvFile = path.join(directory, "demo.ogv");
+  fs.writeFileSync(ogvFile, Buffer.from("OggS\x00\x02\x00\x00theora", "binary"));
+
+  const m4vFile = path.join(directory, "render.m4v");
+  fs.writeFileSync(m4vFile, Buffer.from("\x00\x00\x00\x18ftypM4V ", "binary"));
+
   const binFile = path.join(directory, "blob.dat");
   fs.writeFileSync(binFile, Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x00, 0x02, 0x01]));
 
@@ -188,6 +211,73 @@ test("file preview routes require auth and serve text, markdown, images, svg, pd
         assert.deepEqual(Buffer.from(await rawRes.arrayBuffer()), expectedBytes);
       }
     }
+
+    // Video metadata + inline raw endpoint + HTTP Range seeking for common video formats.
+    for (const [videoPath, expectedMime, expectedBytes] of [
+      [mp4File, "video/mp4", mp4Bytes],
+      [webmFile, "video/webm", webmBytes],
+      [movFile, "video/quicktime", null],
+      [mkvFile, "video/x-matroska", null],
+      [ogvFile, "video/ogg", null],
+      [m4vFile, "video/mp4", null],
+    ] as const) {
+      const metaRes = await fetch(`${baseUrl}/api/file-preview?path=${encodeURIComponent(videoPath)}`, {
+        headers: authHeader,
+      });
+      assert.equal(metaRes.status, 200);
+      const meta = await metaRes.json() as Record<string, unknown>;
+      assert.equal(meta.kind, "video");
+      assert.equal(meta.mimeType, expectedMime);
+
+      const rawRes = await fetch(`${baseUrl}/api/file-preview/raw?path=${encodeURIComponent(videoPath)}`, {
+        headers: authHeader,
+      });
+      assert.equal(rawRes.status, 200);
+      assert.equal(rawRes.headers.get("content-type"), expectedMime);
+      assert.equal(rawRes.headers.get("accept-ranges"), "bytes");
+      assert.equal(rawRes.headers.get("x-content-type-options"), "nosniff");
+      assert.match(rawRes.headers.get("content-disposition") ?? "", /^inline;/);
+      if (expectedBytes) {
+        assert.deepEqual(Buffer.from(await rawRes.arrayBuffer()), expectedBytes);
+      }
+    }
+
+    // HTTP Range (206 Partial Content), suffix range, 416 out-of-bounds, and query-param token auth for <video src>.
+    const partialRes = await fetch(
+      `${baseUrl}/api/file-preview/raw?path=${encodeURIComponent(mp4File)}&token=${encodeURIComponent(token)}`,
+      { headers: { range: "bytes=10-19" } },
+    );
+    assert.equal(partialRes.status, 206);
+    assert.equal(partialRes.headers.get("content-type"), "video/mp4");
+    assert.equal(partialRes.headers.get("accept-ranges"), "bytes");
+    assert.equal(partialRes.headers.get("content-range"), `bytes 10-19/${mp4Bytes.length}`);
+    assert.equal(partialRes.headers.get("content-length"), "10");
+    assert.deepEqual(Buffer.from(await partialRes.arrayBuffer()), mp4Bytes.subarray(10, 20));
+
+    const suffixRes = await fetch(`${baseUrl}/api/file-preview/raw?path=${encodeURIComponent(mp4File)}`, {
+      headers: { ...authHeader, range: "bytes=-8" },
+    });
+    assert.equal(suffixRes.status, 206);
+    assert.equal(
+      suffixRes.headers.get("content-range"),
+      `bytes ${mp4Bytes.length - 8}-${mp4Bytes.length - 1}/${mp4Bytes.length}`,
+    );
+    assert.deepEqual(Buffer.from(await suffixRes.arrayBuffer()), mp4Bytes.subarray(mp4Bytes.length - 8));
+
+    const badRangeRes = await fetch(`${baseUrl}/api/file-preview/raw?path=${encodeURIComponent(mp4File)}`, {
+      headers: { ...authHeader, range: "bytes=99999-" },
+    });
+    assert.equal(badRangeRes.status, 416);
+    assert.equal(badRangeRes.headers.get("content-range"), `bytes */${mp4Bytes.length}`);
+
+    // Video metadata sniffs container codec tags (e.g. legacy mp4v).
+    const mp4vMetaRes = await fetch(`${baseUrl}/api/file-preview?path=${encodeURIComponent(mp4vFile)}`, {
+      headers: authHeader,
+    });
+    assert.equal(mp4vMetaRes.status, 200);
+    const mp4vMeta = await mp4vMetaRes.json() as Record<string, unknown>;
+    assert.equal(mp4vMeta.kind, "video");
+    assert.equal(mp4vMeta.videoCodec, "mp4v");
 
     // Binary file sniff.
     const binRes = await fetch(`${baseUrl}/api/file-preview?path=${encodeURIComponent(binFile)}`, {

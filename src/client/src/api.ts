@@ -1,4 +1,4 @@
-import { authHeaders } from "./token";
+import { authHeaders, withTokenParam } from "./token";
 import type { ClientSplitIds, ClientTabIds, ClientWorkspaceIds } from "./optimistic-creation";
 import type {
   AgentFollowUpRequest,
@@ -129,13 +129,14 @@ export type FilePreviewPayload =
       content: string;
     }
   | {
-      kind: "image" | "pdf" | "audio" | "binary";
+      kind: "image" | "pdf" | "audio" | "video" | "binary";
       path: string;
       realPath: string;
       name: string;
       ext: string;
       bytes: number;
       mimeType: string;
+      videoCodec?: string;
     };
 
 const responseError = async (response: Response): Promise<Error> => {
@@ -530,5 +531,11 @@ export const api = {
     if (response.status === 401) throw new UnauthorizedError();
     if (!response.ok) throw await responseError(response);
     return response.blob();
+  },
+  previewFileRawUrl: (filePath: string, reloadNonce?: number): string => {
+    const query = reloadNonce
+      ? `path=${encodeURIComponent(filePath)}&_r=${encodeURIComponent(String(reloadNonce))}`
+      : `path=${encodeURIComponent(filePath)}`;
+    return withTokenParam(`/api/file-preview/raw?${query}`);
   },
 };

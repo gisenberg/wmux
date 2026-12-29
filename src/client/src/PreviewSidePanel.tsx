@@ -7,6 +7,7 @@ import {
   File,
   FileCode,
   FileText,
+  Film,
   Globe,
   Image as ImageIcon,
   Maximize2,
@@ -21,6 +22,7 @@ import {
 import { api, type FilePreviewPayload } from "./api";
 import { AudioPreviewPlayer } from "./AudioPreviewPlayer";
 import { ImageAnnotator } from "./ImageAnnotator";
+import { VideoPreviewPlayer } from "./VideoPreviewPlayer";
 
 export type WorkspacePreviewEntry =
   | {
@@ -971,7 +973,9 @@ export const PreviewSidePanel = memo(function PreviewSidePanel({
         ? ImageIcon
         : filePayload?.kind === "audio"
           ? Music
-          : filePayload?.kind === "markdown"
+          : filePayload?.kind === "video"
+            ? Film
+            : filePayload?.kind === "markdown"
             ? FileText
             : isCsvOrTsv
               ? Table2
@@ -1263,6 +1267,16 @@ export const PreviewSidePanel = memo(function PreviewSidePanel({
           ) : (
             <div className="preview-side-panel-state">Loading audio…</div>
           )
+        ) : filePayload?.kind === "video" ? (
+          <VideoPreviewPlayer
+            src={api.previewFileRawUrl(filePayload.path, entry.reloadNonce)}
+            name={filePayload.name}
+            ext={filePayload.ext}
+            mimeType={filePayload.mimeType}
+            videoCodec={filePayload.videoCodec}
+            bytesLabel={formatByteSize(filePayload.bytes)}
+            realPath={filePayload.realPath}
+          />
         ) : filePayload?.kind === "pdf" ? (
           blobUrl ? (
             <iframe
